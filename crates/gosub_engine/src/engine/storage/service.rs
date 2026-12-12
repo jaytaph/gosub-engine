@@ -294,6 +294,11 @@ mod tests {
             (PartitionKey::None, o("https://example.org")),
             (PartitionKey::None, o("https://notexample.com")),
             (under("https://example.org"), o("https://ads.test")),
+            // Spells a partition under the site, but is a custom one of an origin off it.
+            (
+                PartitionKey::Custom("top:https://example.com".into()),
+                o("https://ads.test"),
+            ),
         ];
         let cleared = [
             (PartitionKey::None, o("https://example.com")),
