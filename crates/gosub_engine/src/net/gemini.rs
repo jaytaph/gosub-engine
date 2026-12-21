@@ -981,17 +981,24 @@ mod tests {
             "{}",
             body(&first)
         );
+        let key = ("127.0.0.1".to_string(), port);
+        assert!(slow_down::waiting(&key).is_some(), "no delay after a 44");
+        // The delay started when the 44 came in, somewhere inside the first fetch, so time
+        // it from here and hold the second request to what is left of it. Read that after
+        // starting the clock, so it cannot be more than the request really has to wait.
         let asked = std::time::Instant::now();
+        let left = slow_down::waiting(&key).unwrap_or_default();
+        assert!(left <= slow_down::FIRST_DELAY, "{left:?}");
         let second = fetch(&at, None).await.unwrap();
         assert!(
-            asked.elapsed() >= slow_down::FIRST_DELAY - std::time::Duration::from_millis(50),
-            "asked again after {:?}",
+            asked.elapsed() >= left,
+            "asked again after {:?} with {left:?} of the delay left",
             asked.elapsed()
         );
         assert!(body(&second).contains("<p>fine</p>"), "{}", body(&second));
         assert_eq!(server.await.unwrap().len(), 2);
         // Answering ends the delay.
-        assert_eq!(slow_down::waiting(&("127.0.0.1".into(), port)), None);
+        assert_eq!(slow_down::waiting(&key), None);
     }
 
     #[tokio::test]
