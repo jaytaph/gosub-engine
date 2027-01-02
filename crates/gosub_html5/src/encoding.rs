@@ -9,18 +9,23 @@ use gosub_shared::byte_stream::{ByteStream, Confidence, Encoding};
 /// be valid; the parser still sees the ones after it.
 const PRESCAN_BYTES: usize = 1024;
 
-/// The encoding to parse `bytes` in, and how sure it is.
+/// The encoding to parse `bytes` in, and how sure it is. `transport` is the one the response
+/// named, if it named any; only a byte order mark beats it.
 ///
 /// The parser may find another declaration than the prescan does, or one the prescan does not
 /// reach. Text that was decoded by then is wrong, and the parse has to restart (13.2.3.4). The
 /// scripts of a page cannot run twice, so that first parse is done here, without them, up to the
 /// declaration, and only for a document that can need it.
 #[must_use]
-pub fn document_encoding<C: HasDocument>(bytes: &[u8], scripting_enabled: bool) -> (Encoding, Confidence) {
+pub fn document_encoding<C: HasDocument>(
+    bytes: &[u8],
+    transport: Option<Encoding>,
+    scripting_enabled: bool,
+) -> (Encoding, Confidence) {
     // Most documents declare their encoding in here, which saves decoding the rest twice.
     const START: usize = 4 * 1024;
 
-    let (encoding, confidence) = sniff_encoding(bytes);
+    let (encoding, confidence) = sniff_encoding(bytes, transport);
     if confidence != Confidence::Tentative
         || matches!(encoding, Encoding::UTF16LE | Encoding::UTF16BE)
         || !may_declare_encoding(bytes)
@@ -42,11 +47,11 @@ pub fn document_encoding<C: HasDocument>(bytes: &[u8], scripting_enabled: bool) 
     (encoding, confidence)
 }
 
-/// The encoding sniffing algorithm: a byte order mark, which is certain, else what the prescan
-/// finds, else a guess.
+/// The encoding sniffing algorithm: a byte order mark or else `transport`, which are certain, else
+/// what the prescan finds, else a guess.
 #[must_use]
-pub fn sniff_encoding(bytes: &[u8]) -> (Encoding, Confidence) {
-    if let Some(encoding) = Encoding::from_bom(bytes) {
+pub fn sniff_encoding(bytes: &[u8], transport: Option<Encoding>) -> (Encoding, Confidence) {
+    if let Some(encoding) = Encoding::from_bom(bytes).or(transport) {
         return (encoding, Confidence::Certain);
     }
     let encoding = prescan(&bytes[..bytes.len().min(PRESCAN_BYTES)]).unwrap_or_else(|| Encoding::guess(bytes));

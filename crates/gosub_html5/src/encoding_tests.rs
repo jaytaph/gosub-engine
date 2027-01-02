@@ -16,7 +16,7 @@ impl ModuleConfiguration for Config {
 
 /// Parses `bytes` the way the engine does, and returns the encoding it ends in and the tree.
 fn parse(bytes: &[u8]) -> (Encoding, String) {
-    let (encoding, confidence) = document_encoding::<Config>(bytes, true);
+    let (encoding, confidence) = document_encoding::<Config>(bytes, None, true);
     let mut stream = ByteStream::new(encoding, None);
     stream.read_from_bytes(bytes).unwrap();
     stream.set_confidence(confidence);
@@ -103,7 +103,7 @@ fn parse_late_declaration(meta: &str) -> (Encoding, String) {
         "<title>\u{E9}</title><!--{}-->{meta}<p>\u{E9}</p>",
         "x".repeat(2 * PRESCAN_BYTES)
     );
-    assert_eq!(sniff_encoding(html.as_bytes()).0, Encoding::UTF8);
+    assert_eq!(sniff_encoding(html.as_bytes(), None).0, Encoding::UTF8);
     parse(html.as_bytes())
 }
 
@@ -142,15 +142,28 @@ fn a_late_declaration_the_parser_does_not_see(markup: &str) {
     assert_eq!(encoding, Encoding::UTF8);
 }
 
+/// The encoding of the response beats the document's own, and a byte order mark beats both.
+#[test]
+fn the_transport_encoding_is_certain() {
+    let koi8 = Encoding::for_label("koi8-r");
+    let sniff = |bytes: &[u8]| document_encoding::<Config>(bytes, koi8, true);
+
+    assert_eq!(
+        sniff(b"<title>\xc3\xa9</title><meta charset=utf-8>"),
+        (koi8.unwrap(), Confidence::Certain)
+    );
+    assert_eq!(sniff(b"\xef\xbb\xbf<p>"), (Encoding::UTF8, Confidence::Certain));
+}
+
 #[test]
 fn utf8_after_a_long_ascii_start_is_found() {
     let html = format!("<!--{}--><p>é", "x".repeat(100 * 1024));
-    assert_eq!(sniff_encoding(html.as_bytes()).0, Encoding::UTF8);
+    assert_eq!(sniff_encoding(html.as_bytes(), None).0, Encoding::UTF8);
 }
 
 #[test]
 fn utf8_cut_off_in_a_character_is_still_utf8() {
-    assert_eq!(sniff_encoding(b"<p>\xc3\xa9\xc3").0, Encoding::UTF8);
+    assert_eq!(sniff_encoding(b"<p>\xc3\xa9\xc3", None).0, Encoding::UTF8);
 }
 
 #[test_case("text/html; charset=utf-8", Some("UTF-8"); "plain")]

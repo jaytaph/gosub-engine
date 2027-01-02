@@ -218,6 +218,8 @@ pub struct HtmlParseConfig {
     /// The document's referrer policy before any `<meta name="referrer">` in it: the one its
     /// `Referrer-Policy` response header set, else the default.
     pub referrer_policy: ReferrerPolicy,
+    /// The encoding the response's `Content-Type` names. It beats what the document declares.
+    pub charset: Option<Encoding>,
     /// Set to the document's referrer policy once every `<meta name="referrer">` in it has
     /// been seen, before the parse starts: for what the parse fetches through `stylesheets`.
     pub settled_referrer_policy: Option<std::sync::Arc<std::sync::OnceLock<ReferrerPolicy>>>,
@@ -256,6 +258,7 @@ impl Default for HtmlParseConfig {
             timing_scope: None,
             capture_source: false,
             referrer_policy: ReferrerPolicy::default(),
+            charset: None,
             settled_referrer_policy: None,
             scripting_enabled: true,
             scripts: None,
@@ -363,11 +366,12 @@ where
         }
     }
 
-    // A BOM, a `<meta charset>` or a guess from the bytes. It may take a parse to find, so it
+    // A BOM, the response's charset, a `<meta charset>` or a guess from the bytes. It may take a parse to find, so it
     // goes to the blocking pool as the parse below does.
     let scripting_enabled = cfg.scripting_enabled;
+    let charset = cfg.charset;
     let detect = move || -> Result<_, DocumentError> {
-        let (encoding, confidence) = gosub_html5::encoding::document_encoding::<C>(&buf, scripting_enabled);
+        let (encoding, confidence) = gosub_html5::encoding::document_encoding::<C>(&buf, charset, scripting_enabled);
         Ok((buf, encoding, confidence))
     };
     #[cfg(target_arch = "wasm32")]
@@ -626,6 +630,12 @@ pub(crate) fn policy_token(value: &str) -> Option<ReferrerPolicy> {
         return None;
     }
     ReferrerPolicy::parse_token(value)
+}
+
+/// The encoding a `Content-Type` names in its `charset`, if it names one.
+pub(crate) fn content_type_charset(content_type: &str) -> Option<Encoding> {
+    let mime: mime::Mime = content_type.parse().ok()?;
+    Encoding::for_label(mime.get_param(mime::CHARSET)?.as_str())
 }
 
 /// The document's text as the parser reads it in `encoding`, minus a BOM.
@@ -953,6 +963,18 @@ mod tests {
             );
             assert_eq!(images, ["https://example.com/%C3%A9.png"], "{name}");
         }
+    }
+
+    #[test]
+    fn charset_of_a_content_type() {
+        let name = |content_type| content_type_charset(content_type).map(Encoding::name);
+        assert_eq!(name("text/html; charset=utf-8"), Some("UTF-8"));
+        assert_eq!(name("text/html;charset=\"ISO-8859-1\""), Some("windows-1252"));
+        assert_eq!(name("text/html; Charset=Shift_JIS; x=y"), Some("Shift_JIS"));
+        assert_eq!(name("text/html; charset=utf-16"), Some("UTF-16LE"));
+        assert_eq!(name("text/html; charset=nope"), None);
+        assert_eq!(name("text/html"), None);
+        assert_eq!(name(""), None);
     }
 
     #[test]

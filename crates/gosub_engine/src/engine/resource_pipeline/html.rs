@@ -274,6 +274,7 @@ impl<C: RenderConfiguration> HtmlPipelineImpl<C> {
             timing_scope,
             capture_source: self.capture_source,
             referrer_policy: header_policy,
+            charset: meta.content_type.as_deref().and_then(crate::html::content_type_charset),
             settled_referrer_policy: Some(settled_policy.clone()),
             scripting_enabled: self.scripting,
             scripts: self.scripts.clone(),
@@ -1688,6 +1689,64 @@ mod tests {
         // Assert: 3 subresources were submitted (stylesheet, script, image)
         let count = seen_children.lock().len();
         assert_eq!(count, 3, "expected 3 subresource fetches, saw {}", count);
+    }
+
+    /// A page is decoded in the charset of its `Content-Type`, whatever its bytes look like and
+    /// whatever it declares itself.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_charset_of_the_response_is_used() {
+        let pages: [(Option<&str>, &[u8], &str); 5] = [
+            // not valid UTF-8, which the detection alone takes for a legacy encoding
+            (
+                Some("text/html; charset=utf-8"),
+                b"<title>caf\xc3\xa9 \xff</title>",
+                "caf\u{E9} \u{FFFD}",
+            ),
+            (
+                Some("text/html; charset=utf-8"),
+                b"<title>\xc3\xa9</title><meta charset=koi8-r>",
+                "\u{E9}",
+            ),
+            (
+                Some("text/html; charset=koi8-r"),
+                b"<title>\xd0\xd2</title><meta charset=utf-8>",
+                "\u{43F}\u{440}",
+            ),
+            (
+                Some("text/html"),
+                b"<title>\xd0\xd2</title><meta charset=koi8-r>",
+                "\u{43F}\u{440}",
+            ),
+            (None, b"<title>\xd0\xd2</title><meta charset=koi8-r>", "\u{43F}\u{440}"),
+        ];
+        for (content_type, body, title) in pages {
+            let (io_tx, _) = start_dummy_io();
+            let mut pipeline = HtmlPipelineImpl::<DefaultRenderConfig>::new(
+                ZoneId::new(),
+                TabId::new(),
+                io_tx,
+                None,
+                10 * 1024 * 1024,
+                Arc::new(Mutex::new(Default::default())),
+                true,
+            );
+            let (req, handle) = test_request("https://example.com/");
+            let mut meta = test_meta("https://example.com/");
+            meta.content_type = content_type.map(str::to_owned);
+
+            let (doc, source, _) =
+                HtmlPipeline::<DefaultRenderConfig>::parse_bytes(&mut pipeline, req, handle, meta, body)
+                    .await
+                    .expect("parse_bytes should succeed")
+                    .into_parts();
+            let doc = doc.expect("parsed in-process");
+            assert_eq!(
+                crate::html::document_title(&doc).as_deref(),
+                Some(title),
+                "{content_type:?}"
+            );
+            assert!(source.expect("the source is kept").contains(title), "{content_type:?}");
+        }
     }
 
     /// The response's `Referrer-Policy` header is the document's policy until a

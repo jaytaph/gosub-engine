@@ -219,7 +219,8 @@ fn content_type_for(path: &Path) -> &'static str {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let ext = ext.cow_to_ascii_lowercase();
     match ext.as_ref() {
-        "html" | "htm" | "xhtml" => "text/html; charset=utf-8",
+        // No charset: the file says it itself, or the parser works it out.
+        "html" | "htm" | "xhtml" => "text/html",
         "css" => "text/css; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",
         "json" => "application/json",
@@ -436,7 +437,7 @@ mod tests {
         match result {
             FetchResult::Buffered { meta, body } => {
                 assert_eq!(meta.status, 200);
-                assert_eq!(meta.content_type.as_deref(), Some("text/html; charset=utf-8"));
+                assert_eq!(meta.content_type.as_deref(), Some("text/html"));
                 assert!(std::str::from_utf8(&body).unwrap().contains("hello"));
             }
             other => panic!("expected buffered response, got {other:?}"),
@@ -534,7 +535,7 @@ mod tests {
 
     #[test]
     fn content_types_cover_the_common_cases() {
-        assert_eq!(content_type_for(Path::new("x.html")), "text/html; charset=utf-8");
+        assert_eq!(content_type_for(Path::new("x.html")), "text/html");
         assert_eq!(content_type_for(Path::new("x.PNG")), "image/png");
         assert_eq!(content_type_for(Path::new("x.unknown")), "application/octet-stream");
         assert_eq!(content_type_for(Path::new("no-extension")), "application/octet-stream");

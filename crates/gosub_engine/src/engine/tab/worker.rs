@@ -4251,7 +4251,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             let meta = {
                 let mut meta = FetchResultMeta::synthetic(url.clone());
                 meta.content_length = Some(html.len() as u64);
-                meta.content_type = Some("text/html".into());
+                meta.content_type = Some("text/html; charset=utf-8".into());
                 meta.has_body = true;
                 meta
             };
