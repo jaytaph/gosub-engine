@@ -58,7 +58,7 @@ When a navigation fetch completes, the tab worker calls
         such as `localhost` may still name itself. An IP address may only
         name itself.
     -   A `Secure` cookie arriving over plain HTTP is dropped.
-    -   The `__Secure-` and `__Host-` name prefixes are enforced
+    -   The `__Secure-` and `__Host-` name prefixes are enforced, in any case
         (RFC 6265bis §4.1.3): `__Host-` additionally requires `Path=/` and no
         `Domain`.
 3.  **Resolve expiry**: `Max-Age` wins over `Expires`; both are folded into a

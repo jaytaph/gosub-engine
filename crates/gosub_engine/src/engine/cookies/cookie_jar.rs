@@ -62,6 +62,14 @@ fn is_valid_cookie_domain(request_host: &str, domain: &str) -> bool {
     dom.len() > suffix.as_bytes().len() || (req == dom && !suffix.is_known())
 }
 
+/// Whether the cookie `name` starts with `prefix`, in any case (RFC 6265bis §5.7): a server that
+/// compares names without case would take `__HOST-sid` for its own `__Host-sid`.
+fn has_name_prefix(name: &str, prefix: &str) -> bool {
+    name.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 /// The longest a cookie may live, in seconds: 400 days (RFC 6265bis §5.5). Both `Expires`
 /// (§5.6.1) and `Max-Age` (§5.6.2) are capped to it.
 const MAX_COOKIE_LIFETIME_SECS: i64 = 400 * 24 * 60 * 60;
@@ -768,11 +776,11 @@ impl CookieJar for DefaultCookieJar {
             // Enforce cookie name prefixes (RFC 6265bis §4.1.3).
             //
             // __Secure-: cookie must have the Secure attribute.
-            if cookie.name.starts_with("__Secure-") && !cookie.secure {
+            if has_name_prefix(&cookie.name, "__Secure-") && !cookie.secure {
                 continue;
             }
             // __Host-: cookie must have Secure, no Domain attribute, and Path=/.
-            if cookie.name.starts_with("__Host-")
+            if has_name_prefix(&cookie.name, "__Host-")
                 && (!cookie.secure || cookie.domain.is_some() || cookie.path.as_deref() != Some("/"))
             {
                 continue;
@@ -1778,6 +1786,47 @@ mod tests {
             jar.get_request_cookies(&req, None, SameSiteContext::SameSite).is_none(),
             "__Host- with Path != / must be dropped"
         );
+    }
+
+    #[test]
+    fn name_prefixes_are_matched_in_any_case() {
+        let page = url("https://example.com/app");
+        for (from, cookie) in [
+            (
+                "http://evil.example.com/",
+                "__HOST-sid=1; Domain=example.com; Path=/app",
+            ),
+            (
+                "http://evil.example.com/",
+                "__secure-sid=1; Domain=example.com; Path=/app",
+            ),
+            ("https://example.com/", "__SECURE-sid=1; Path=/"),
+            ("https://example.com/", "__host-sid=1; Path=/"),
+            ("https://example.com/", "__hOsT-sid=1; Secure; Path=/app"),
+            (
+                "https://example.com/",
+                "__HOST-sid=1; Secure; Path=/; Domain=example.com",
+            ),
+        ] {
+            let mut jar = DefaultCookieJar::new();
+            jar.store_response_cookies(&url(from), &headers(&[cookie]), None);
+            let sent = jar.get_request_cookies(&page, None, SameSiteContext::SameSite);
+            assert_eq!(sent, None, "{cookie} from {from}");
+        }
+
+        // One that keeps to the rules is stored under the name the server gave it, and a name
+        // that only resembles a prefix has no rules.
+        for (cookie, pair) in [
+            ("__HOST-sid=1; Secure; Path=/", "__HOST-sid=1"),
+            ("__secure-sid=1; Secure", "__secure-sid=1"),
+            ("__HOST=1", "__HOST=1"),
+            ("x__HOST-sid=1", "x__HOST-sid=1"),
+        ] {
+            let mut jar = DefaultCookieJar::new();
+            jar.store_response_cookies(&url("https://example.com/"), &headers(&[cookie]), None);
+            let sent = jar.get_request_cookies(&page, None, SameSiteContext::SameSite);
+            assert_eq!(sent.as_deref(), Some(pair), "{cookie}");
+        }
     }
 
     // ── Expiry / Max-Age ──────────────────────────────────────────────────────
