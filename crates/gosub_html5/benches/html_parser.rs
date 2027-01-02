@@ -4,16 +4,11 @@
 //! Run allocs:    cargo bench -p gosub_html5 --bench html_parser -- allocs
 //! Run attrs:     cargo bench -p gosub_html5 --bench html_parser -- many-attributes
 //!
-//! The allocation benchmarks use a custom global allocator defined in this file
-//! (applies only to this benchmark binary).
+//! The allocation benchmarks use the counting global allocator in `common/alloc.rs`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, unsafe_code)]
 
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
-use std::io::Read as _;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use criterion::measurement::{Measurement, ValueFormatter};
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use gosub_css3::system::Css3System;
 use gosub_html5::document::document_impl::DocumentImpl;
@@ -21,6 +16,15 @@ use gosub_html5::parser::Html5Parser;
 use gosub_html5::{html_compile, testing::tree_construction};
 use gosub_interface::config::ModuleConfiguration;
 use std::time::Duration;
+
+// The counting allocator and the WHATWG spec, shared with the tokenizer benchmarks.
+#[path = "common/alloc.rs"]
+mod alloc;
+#[path = "common/whatwg.rs"]
+mod whatwg;
+
+use alloc::{AllocBytes, AllocOps};
+use whatwg::{load_whatwg_spec_full, whatwg_slice};
 
 // Config
 
@@ -31,104 +35,6 @@ impl ModuleConfiguration for Config {
     type CssSystem = Css3System;
     type Document = DocumentImpl<Self>;
     type HtmlParser = Html5Parser<'static, Self>;
-}
-
-// Counting allocator
-
-/// Total allocation calls (monotonically increasing; never decremented).
-static ALLOC_OPS: AtomicU64 = AtomicU64::new(0);
-/// Total bytes allocated (including realloc growth; never decremented).
-static ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
-
-struct CountingAllocator;
-
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_OPS.fetch_add(1, Ordering::Relaxed);
-        ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        ALLOC_OPS.fetch_add(1, Ordering::Relaxed);
-        ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
-        unsafe { System.alloc_zeroed(layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        if new_size > layout.size() {
-            ALLOC_OPS.fetch_add(1, Ordering::Relaxed);
-            ALLOC_BYTES.fetch_add((new_size - layout.size()) as u64, Ordering::Relaxed);
-        }
-        unsafe { System.realloc(ptr, layout, new_size) }
-    }
-}
-
-#[global_allocator]
-static GLOBAL: CountingAllocator = CountingAllocator;
-
-// Custom criterion measurements
-
-struct CountFormatter(&'static str);
-impl ValueFormatter for CountFormatter {
-    fn scale_values(&self, _typical: f64, _values: &mut [f64]) -> &'static str {
-        self.0
-    }
-    fn scale_throughputs(&self, _typical: f64, _throughput: &Throughput, _values: &mut [f64]) -> &'static str {
-        self.0
-    }
-    fn scale_for_machines(&self, _values: &mut [f64]) -> &'static str {
-        self.0
-    }
-}
-
-struct AllocOps;
-impl Measurement for AllocOps {
-    type Intermediate = u64;
-    type Value = u64;
-    fn start(&self) -> u64 {
-        ALLOC_OPS.load(Ordering::SeqCst)
-    }
-    fn end(&self, i: u64) -> u64 {
-        ALLOC_OPS.load(Ordering::SeqCst).saturating_sub(i)
-    }
-    fn add(&self, a: &u64, b: &u64) -> u64 {
-        a + b
-    }
-    fn zero(&self) -> u64 {
-        0
-    }
-    fn to_f64(&self, v: &u64) -> f64 {
-        *v as f64
-    }
-    fn formatter(&self) -> &dyn ValueFormatter {
-        &CountFormatter("alloc-ops")
-    }
-}
-
-struct AllocBytes;
-impl Measurement for AllocBytes {
-    type Intermediate = u64;
-    type Value = u64;
-    fn start(&self) -> u64 {
-        ALLOC_BYTES.load(Ordering::SeqCst)
-    }
-    fn end(&self, i: u64) -> u64 {
-        ALLOC_BYTES.load(Ordering::SeqCst).saturating_sub(i)
-    }
-    fn add(&self, a: &u64, b: &u64) -> u64 {
-        a + b
-    }
-    fn zero(&self) -> u64 {
-        0
-    }
-    fn to_f64(&self, v: &u64) -> f64 {
-        *v as f64
-    }
-    fn formatter(&self) -> &dyn ValueFormatter {
-        &CountFormatter("alloc-bytes")
-    }
 }
 
 // HTML inputs
@@ -217,43 +123,6 @@ fn generate_large_html() -> String {
 
     html.push_str("</body>\n</html>");
     html
-}
-
-// Real-world HTML inputs
-
-/// How many bytes of the WHATWG spec to feed the parser in the `whatwg_spec`
-/// (slice) benchmark. The slice gives fast, stable samples; the `whatwg_full`
-/// benchmark parses the entire ~15.5 MB file to expose scaling behavior.
-const WHATWG_BENCH_BYTES: usize = 512 * 1024;
-
-/// Loads the full WHATWG HTML Living Standard from `resources/whatwg.html.gz`
-/// in the workspace root. Decompressed once at startup.
-fn load_whatwg_spec_full() -> String {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/whatwg.html.gz");
-    let file = std::fs::File::open(&path).unwrap_or_else(|e| panic!("failed to open {}: {e}", path.display()));
-    let mut decoder = flate2::read::GzDecoder::new(file);
-    let mut html = String::new();
-    decoder
-        .read_to_string(&mut html)
-        .expect("failed to decompress whatwg.html.gz");
-
-    // Neuter external resource URLs: the parser fetches stylesheets synchronously
-    // during parsing, and a CPU benchmark must not depend on the network.
-    #[allow(clippy::disallowed_methods)] // str::replace: one-time setup, not a hot path
-    html.replace("https://resources.whatwg.org/", "bench://resources.whatwg.org/")
-}
-
-/// Returns the first `WHATWG_BENCH_BYTES` of the spec, truncated at the last
-/// `>` before the byte limit so we never cut inside a tag.
-fn whatwg_slice(full: &str) -> String {
-    if full.len() <= WHATWG_BENCH_BYTES {
-        return full.to_string();
-    }
-    let cut = full[..WHATWG_BENCH_BYTES]
-        .rfind('>')
-        .map(|i| i + 1)
-        .unwrap_or(WHATWG_BENCH_BYTES);
-    full[..cut].to_string()
 }
 
 // Benchmark helpers
