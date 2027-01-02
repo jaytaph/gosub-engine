@@ -282,6 +282,9 @@ mod probe_inventory {
         "forkserver-no-socket",
         "forkserver-no-newuser-clone",
         "read-only-opens",
+        "truncate-service",
+        "truncate-device",
+        "truncate-fonts",
         "nicer-than-target",
         "forkserver-no-tgkill-other",
         "forkserver-child-sigsys",
@@ -629,6 +632,17 @@ mod sandbox_enforcement {
     fn read_only_roles_cannot_open_for_writing() {
         let st = probe("read-only-opens");
         assert!(st.success(), "a writing open got through the read-only filter: {st:?}");
+    }
+
+    /// A role with a writable path can truncate only by opening for writing,
+    /// which Landlock scopes on every ABI; truncation as such it checks only
+    /// from ABI 3 on. Each probe skips (exit 0) where Landlock is unavailable.
+    #[test]
+    fn writing_roles_truncate_only_through_a_writing_open() {
+        for name in ["truncate-service", "truncate-device", "truncate-fonts"] {
+            let st = probe(name);
+            assert!(st.success(), "{name}: a non-writing open was not refused, got {st:?}");
+        }
     }
 
     /// A child already nicer than the target priority keeps its nice value and

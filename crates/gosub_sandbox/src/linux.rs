@@ -1888,7 +1888,7 @@ pub fn lock_down_service(name: &str, filesystem: bool, device: bool, fs_allow: &
 
     // A read-only filesystem service is read-only at the syscall layer too, so
     // a kernel without Landlock leaves it no write path (a device service opens
-    // its device read-write and keeps `openat` as it is, under Landlock).
+    // its device read-write, so its writing opens stay, scoped by Landlock).
     if filesystem && !writes && !device {
         enforce_read_only_opens(name);
     }
@@ -2151,6 +2151,14 @@ fn install_with(
     // scrubbed, core-less crash report (see `install_crash_reporter`).
     install_crash_reporter();
 
+    // Any role with `openat` relies on Landlock to decide what each open may do
+    // to which file. The two open forms Landlock lets through unjudged are
+    // refused first, on every kernel and whatever paths the role was granted.
+    // Stacked before the main filter, which would not allow installing it.
+    if allowed.contains(&libc::SYS_openat) {
+        install_truncating_opens_need_write()?;
+    }
+
     let filter = SeccompFilter::new(
         rules,
         SeccompAction::Trap,  // default & argument-mismatch: SIGSYS → sigsys_handler → re-raised
@@ -2200,6 +2208,13 @@ fn install_clone3_enosys() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Mask of the two access-mode bits in `open` flags, as the kernel defines it
+/// (stable UAPI); both bits set is access mode 3, the ioctl-only one. Spelled
+/// out instead of `libc::O_ACCMODE` because musl's value includes `O_PATH` as
+/// well, and a rule masked with that never matches a plain mode-3 open.
+#[cfg(feature = "multi-process")]
+const ACCMODE: u64 = 0o3;
+
 /// Install a stacked pre-filter that makes a read-only role's opens read-only
 /// at the syscall layer: `openat`/`open` asking for write access, `O_CREAT` or
 /// `O_TRUNC` fail with `EACCES`. Landlock scopes *which* paths a role reaches,
@@ -2209,6 +2224,38 @@ fn install_clone3_enosys() -> Result<(), Box<dyn std::error::Error>> {
 /// the same refusal Landlock would give instead of killing the process.
 #[cfg(feature = "multi-process")]
 fn install_read_only_opens() -> Result<(), Box<dyn std::error::Error>> {
+    // Seccomp cannot express a masked "not equal", so every writing form gets
+    // a rule of its own: the access modes that are not O_RDONLY (write-only,
+    // read-write, and the ioctl-only 3), then O_CREAT, then O_TRUNC.
+    refuse_opens(&[
+        (ACCMODE, libc::O_WRONLY as u64),
+        (ACCMODE, libc::O_RDWR as u64),
+        (ACCMODE, ACCMODE),
+        (libc::O_CREAT as u64, libc::O_CREAT as u64),
+        (libc::O_TRUNC as u64, libc::O_TRUNC as u64),
+    ])
+}
+
+/// Install a stacked pre-filter under which an open can truncate only if it
+/// also opens for writing. Landlock asks of an open the rights its access mode
+/// implies, and looks at truncation itself only from ABI 3 (Linux 6.2) on. On
+/// older kernels `O_RDONLY | O_TRUNC` therefore empties a file granted for
+/// reading only, and access mode 3 - which implies no right on any ABI -
+/// empties any file the user may write, granted or not. Both forms fail with
+/// `EACCES` here, mode 3 also without `O_TRUNC`. `O_WRONLY` or `O_RDWR` with
+/// `O_TRUNC` (`File::create`) passes, since Landlock wants `WRITE_FILE` for it.
+#[cfg(feature = "multi-process")]
+fn install_truncating_opens_need_write() -> Result<(), Box<dyn std::error::Error>> {
+    // Access mode 3, or O_TRUNC while both access bits are clear (O_RDONLY).
+    let trunc = libc::O_TRUNC as u64;
+    refuse_opens(&[(ACCMODE, ACCMODE), (ACCMODE | trunc, trunc)])
+}
+
+/// Install a stacked pre-filter that answers `EACCES` to an `openat`/`open`
+/// whose flags satisfy `flags & mask == value` for some `(mask, value)` pair
+/// in `forms`.
+#[cfg(feature = "multi-process")]
+fn refuse_opens(forms: &[(u64, u64)]) -> Result<(), Box<dyn std::error::Error>> {
     use seccompiler::{
         apply_filter_all_threads, BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition,
         SeccompFilter, SeccompRule,
@@ -2220,20 +2267,10 @@ fn install_read_only_opens() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(target_arch = "aarch64")]
     let arch = seccompiler::TargetArch::aarch64;
 
-    // Rules OR together; seccomp has no masked "not equal", so each writing
-    // form is its own rule: an access mode other than O_RDONLY (write-only,
-    // read-write, and the ioctl-only 3), or O_CREAT, or O_TRUNC.
-    let writing = |flags: u8| -> Result<Vec<SeccompRule>, Box<dyn std::error::Error>> {
-        let accmode = libc::O_ACCMODE as u64;
-        let forms = [
-            (accmode, libc::O_WRONLY as u64),
-            (accmode, libc::O_RDWR as u64),
-            (accmode, accmode),
-            (libc::O_CREAT as u64, libc::O_CREAT as u64),
-            (libc::O_TRUNC as u64, libc::O_TRUNC as u64),
-        ];
+    // One rule per form; rules OR together.
+    let refused = |flags: u8| -> Result<Vec<SeccompRule>, Box<dyn std::error::Error>> {
         let mut rules = Vec::new();
-        for (mask, value) in forms {
+        for &(mask, value) in forms {
             let cond = SeccompCondition::new(flags, SeccompCmpArgLen::Dword, SeccompCmpOp::MaskedEq(mask), value)?;
             rules.push(SeccompRule::new(vec![cond])?);
         }
@@ -2241,14 +2278,14 @@ fn install_read_only_opens() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
     // `flags` is argument 2 of `openat`, argument 1 of `open`.
-    rules.insert(libc::SYS_openat as i64, writing(2)?);
+    rules.insert(libc::SYS_openat as i64, refused(2)?);
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-    rules.insert(libc::SYS_open as i64, writing(1)?);
+    rules.insert(libc::SYS_open as i64, refused(1)?);
 
     let filter = SeccompFilter::new(
         rules,
         SeccompAction::Allow,                      // mismatch: defer to the main filter
-        SeccompAction::Errno(libc::EACCES as u32), // match (a writing open): refused
+        SeccompAction::Errno(libc::EACCES as u32), // match (one of `forms`): refused
         arch,
     )?;
     let program: BpfProgram = filter.try_into()?;
