@@ -49,20 +49,18 @@ pub struct BrokeredLoader {
     /// judges the request's policies by, and whether `file:` neighbours may be
     /// loaded.
     document: Option<(Url, ReferrerPolicy)>,
-    /// The navigation that committed `document`. `reference` names only the
-    /// tab, so each request registers it to be counted under that page.
-    navigation: Option<NavigationId>,
     /// The tab's `Accept-Language`, as the in-process fetches send it.
     accept_language: Option<String>,
     /// How long a load waits for its reply: [`BROKER_REPLY_TIMEOUT`], shorter in tests.
     reply_timeout: Duration,
-    /// What this loader's requests say they are for: a document reference of
-    /// its own, one per loader (so one per tab), shared by the per-document
-    /// loaders cloned from it. The I/O side records which tab it belongs to,
-    /// which is what attributes the requests' events (the developer panel's
-    /// network log, the activity strip) to the tab; a reference no tab owns
-    /// reports nothing. One per tab bounds what the registry and the map
-    /// hold, where one per document would grow with every render.
+    /// What this loader's requests say they are for. Bound to a document: the
+    /// navigation that committed it, as the in-process loads name it. The I/O
+    /// side finds the document's address space and cookies by it, and a render
+    /// pass can still be asking after the tab has moved on, so two documents
+    /// must not share one. Otherwise a document reference of the loader's own,
+    /// one per tab, which the I/O side records the tab of. Either attributes
+    /// the requests' events (the developer panel's network log, the activity
+    /// strip) to the tab; a reference no tab owns reports nothing.
     reference: RequestReference,
 }
 
@@ -84,7 +82,6 @@ impl BrokeredLoader {
             cancel: CancellationToken::new(),
             runtime: tokio::runtime::Handle::try_current().ok(),
             document: None,
-            navigation: None,
             accept_language: None,
             reply_timeout: BROKER_REPLY_TIMEOUT,
             reference: next_document_reference(),
@@ -126,7 +123,7 @@ impl ResourceLoader for BrokeredLoader {
     ) -> Option<Arc<dyn ResourceLoader>> {
         Some(Arc::new(Self {
             document: url.map(|url| (url.clone(), policy)),
-            navigation,
+            reference: navigation.map_or(self.reference, RequestReference::Navigation),
             ..self.clone()
         }))
     }
@@ -142,7 +139,8 @@ impl BrokeredLoader {
     /// loopback and skips the opaque-response filter, and the renderer is
     /// the one naming it. `kind` picks the mixed-content handling and the
     /// destination, and is what the tab's records (network log, mixed-content
-    /// findings) call the load, as for an in-process one.
+    /// findings) call the load, as for an in-process one; a `Document` there is
+    /// recorded as `Other`.
     fn request(&self, url: &Url, kind: ResourceKind, document: Option<(Url, ReferrerPolicy)>) -> FetchRequest {
         let mut headers = http::HeaderMap::new();
         if let Some(langs) = &self.accept_language {
@@ -153,9 +151,6 @@ impl BrokeredLoader {
         let req_id = RequestId::new();
         // The initiator is what the network's `Application` maps back to.
         REF_REGISTRY.register_request(req_id, kind, Initiator::Parser);
-        if let Some(nav) = self.navigation {
-            REF_REGISTRY.register_navigation(req_id, nav);
-        }
         let mut builder = FetchRequest::builder(Method::GET, url.clone())
             .with_req_id(req_id)
             .with_reference(REF_REGISTRY.to_net(self.reference))
@@ -195,8 +190,8 @@ impl BrokeredLoader {
     ///
     /// What [`request`](Self::request) registered for it is dropped once the I/O side is done
     /// with the request: it answered, or dropped the reply, which is how it reports a fetch it
-    /// cancelled, queued or running. Not when the wait runs out: a load still queued reads its
-    /// navigation when the I/O side starts it, and would count under the page committed by then.
+    /// cancelled, queued or running. Not when the wait runs out: the I/O side reads the kind of a
+    /// load still queued when it starts it.
     /// The I/O side does not drop it itself for a load no tab owns, nor for one cancelled
     /// before it started.
     fn fetch(&self, req: FetchRequest) -> Result<FetchResult, LoadError> {
@@ -548,28 +543,225 @@ mod tests {
         );
     }
 
-    /// A loader bound to a navigation registers it for each request, which is how the
-    /// security state knows the page a load was for.
+    /// Each render pass's loader asks under the navigation of the document it was bound to,
+    /// also once the tab's loader has been bound to the next one.
     #[test]
-    fn a_bound_loader_registers_its_navigation_per_request() {
-        let (io_tx, _io_rx) = tokio::sync::mpsc::unbounded_channel();
+    fn a_bound_loader_asks_under_its_documents_navigation() {
+        let (io_tx, mut io_rx) = tokio::sync::mpsc::unbounded_channel();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _in_rt = rt.enter();
         let loader = BrokeredLoader::new(ZoneId::new(), None, io_tx);
         let page = Url::parse("https://a.test/").unwrap();
-        let nav = NavigationId::new();
-        let bound = BrokeredLoader {
-            document: Some((page.clone(), ReferrerPolicy::default())),
-            navigation: Some(nav),
-            ..loader.clone()
+        let bind = |nav| {
+            loader
+                .for_document(Some(&page), ReferrerPolicy::default(), nav)
+                .expect("a brokered loader binds to a document")
         };
-        let url = Url::parse("https://cdn.test/a.png").unwrap();
+        let (left, shown) = (NavigationId::new(), NavigationId::new());
+        let (for_left, for_shown, unbound) = (bind(Some(left)), bind(Some(shown)), bind(None));
 
-        let req = bound.request(&url, ResourceKind::Stylesheet, bound.document.clone());
-        assert_eq!(REF_REGISTRY.request_navigation(req.req_id), Some(nav));
-        REF_REGISTRY.forget_request(req.req_id);
-        assert_eq!(REF_REGISTRY.request_navigation(req.req_id), None);
+        for (bound, reference) in [
+            (for_shown, RequestReference::Navigation(shown)),
+            (for_left, RequestReference::Navigation(left)),
+            (unbound, loader.reference),
+        ] {
+            let load = std::thread::spawn(move || {
+                bound.load(&Url::parse("https://cdn.test/a.css").unwrap(), ResourceKind::Stylesheet)
+            });
+            let Some(IoCommand::Fetch { req, .. }) = io_rx.blocking_recv() else {
+                panic!("the load is submitted");
+            };
+            assert_eq!(REF_REGISTRY.from_net(req.reference), Some(reference));
+            assert!(load.join().unwrap().is_err(), "nothing answers it here");
+        }
+    }
 
-        let req = loader.request(&url, ResourceKind::Stylesheet, None);
-        assert_eq!(REF_REGISTRY.request_navigation(req.req_id), None);
+    /// The `Cookie` header each path was asked for with.
+    type Seen = Arc<parking_lot::Mutex<Vec<(String, String)>>>;
+
+    /// A server on 127.0.0.1 that answers with what `reply` says for the path: status line and
+    /// headers. An empty stylesheet is the body.
+    fn serve_styles(reply: impl Fn(&str) -> String + Send + Sync + 'static) -> (u16, Seen) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Seen::default();
+        let (reply, log) = (Arc::new(reply), Arc::clone(&seen));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let (reply, log) = (Arc::clone(&reply), Arc::clone(&log));
+                std::thread::spawn(move || {
+                    let mut head = [0u8; 4096];
+                    let n = stream.read(&mut head).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&head[..n]).into_owned();
+                    let path = head.split(' ').nth(1).unwrap_or("/").to_owned();
+                    let cookie = head
+                        .lines()
+                        .filter_map(|line| line.split_once(": "))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                        .map_or(String::new(), |(_, value)| value.to_owned());
+                    log.lock().push((path.clone(), cookie));
+                    let head = reply(&path);
+                    let _ = stream.write_all(
+                        format!("{head}Content-Type: text/css\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .as_bytes(),
+                    );
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    /// A tab whose jar holds `cookies` of `site`, with an I/O runtime, and how it moves on to
+    /// a page answered from an address space: the loader of that page's render passes.
+    struct Tab {
+        tab: TabId,
+        ctx: Arc<crate::engine::EngineContext>,
+        loader: BrokeredLoader,
+        _io: crate::net::io_runtime::IoHandle,
+    }
+
+    impl Tab {
+        fn new(site: &str, cookies: &[&str]) -> Self {
+            let (event_tx, _events) = tokio::sync::broadcast::channel(16);
+            let ctx = Arc::new(crate::engine::EngineContext {
+                event_tx,
+                ..Default::default()
+            });
+            let tab = TabId::new();
+            let jar: crate::engine::cookies::CookieJarHandle = crate::engine::cookies::DefaultCookieJar::new().into();
+            let mut headers = http::HeaderMap::new();
+            for cookie in cookies {
+                headers.append(http::header::SET_COOKIE, cookie.parse().unwrap());
+            }
+            jar.write()
+                .store_response_cookies(&Url::parse(site).unwrap(), &headers, None);
+            ctx.tab_identities.register(tab, jar, Default::default());
+            let io = crate::net::io_runtime::spawn_io_thread(Arc::clone(&ctx));
+            let loader = BrokeredLoader::new(ZoneId::new(), Some(tab), io.subscribe());
+            Self {
+                tab,
+                ctx,
+                loader,
+                _io: io,
+            }
+        }
+
+        fn show(&self, page: &str, space: crate::net::ssrf::AddressSpace) -> Arc<dyn ResourceLoader> {
+            let (page, navigation) = (Url::parse(page).unwrap(), NavigationId::new());
+            let reference = RequestReference::Navigation(navigation);
+            self.ctx.request_reference_map.write().insert(reference, self.tab);
+            let identities = &self.ctx.tab_identities;
+            identities.set_top_level(self.tab, page.clone());
+            identities.start_navigation(self.tab, navigation, None);
+            identities.record_navigation(self.tab, navigation, space);
+            identities.commit_navigation(self.tab, navigation);
+            self.loader
+                .for_document(Some(&page), ReferrerPolicy::default(), Some(navigation))
+                .expect("a brokered loader binds to a document")
+        }
+    }
+
+    /// A render pass still running when its tab moves on reaches what its own page may reach:
+    /// a public page's does not get to this machine once the tab shows a page of this machine,
+    /// and the other way round nothing is taken from it.
+    #[test]
+    fn a_late_load_reaches_as_far_as_its_own_page() {
+        use crate::net::ssrf::AddressSpace::{Loopback, Public};
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _in_rt = rt.enter();
+        let (port, seen) = serve_styles(|_| "HTTP/1.1 200 OK\r\n".to_owned());
+        let local = format!("http://127.0.0.1:{port}");
+        let load = |loader: &Arc<dyn ResourceLoader>, path: &str| {
+            loader.load(
+                &Url::parse(&format!("{local}{path}")).unwrap(),
+                ResourceKind::Stylesheet,
+            )
+        };
+
+        let tab = Tab::new(&local, &[]);
+        let public = tab.show("http://public.test/", Public);
+        assert!(load(&public, "/shown-public").is_err());
+        let private = tab.show(&format!("{local}/"), Loopback);
+        assert!(load(&private, "/shown-private").is_ok());
+        assert!(load(&public, "/late-public").is_err());
+        let _next = tab.show("http://public.test/next", Public);
+        assert!(load(&private, "/late-private").is_ok());
+
+        let paths: Vec<_> = seen.lock().iter().map(|(path, _)| path.clone()).collect();
+        assert_eq!(paths, ["/shown-private", "/late-private"]);
+    }
+
+    /// A load under way when its tab moves on to the site it is redirected to stays a load of
+    /// the page that was left: the site's `SameSite` cookies are not sent. The fetcher in this
+    /// process asks for a hop's cookies by the request's reference alone.
+    #[test]
+    fn a_late_load_gets_no_cookies_as_the_next_page() {
+        assert_late_load_gets_no_cookies(0);
+    }
+
+    /// Nor are they once so many pages came in between that the tab no longer knows which
+    /// page was left.
+    #[test]
+    fn a_late_load_of_a_forgotten_page_gets_no_cookies() {
+        assert_late_load_gets_no_cookies(crate::net::tab_identity::KEPT_DOCUMENTS);
+    }
+
+    fn assert_late_load_gets_no_cookies(pages_between: usize) {
+        use crate::net::ssrf::AddressSpace::Loopback;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _in_rt = rt.enter();
+        // `/hop` is answered once the next page has loaded something.
+        let (moved_on, wait) = std::sync::mpsc::channel();
+        let wait = parking_lot::Mutex::new(wait);
+        let (port, seen) = serve_styles(move |path| match path {
+            "/hop" => {
+                let _ = wait.lock().recv_timeout(Duration::from_secs(10));
+                "HTTP/1.1 302 Found\r\nLocation: /target\r\n".to_owned()
+            }
+            path => {
+                if path == "/own" {
+                    let _ = moved_on.send(());
+                }
+                "HTTP/1.1 200 OK\r\n".to_owned()
+            }
+        });
+        let site = format!("http://127.0.0.1:{port}");
+        let tab = Tab::new(&site, &["strict=1; SameSite=Strict", "lax=1; SameSite=Lax"]);
+        let url = |path: &str| Url::parse(&format!("{site}{path}")).unwrap();
+
+        let left = tab.show("http://left.test/", Loopback);
+        let hop = url("/hop");
+        let late = std::thread::spawn(move || left.load(&hop, ResourceKind::Stylesheet));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while seen.lock().is_empty() {
+            assert!(std::time::Instant::now() < deadline, "the load never started");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for n in 0..pages_between {
+            tab.show(&format!("http://between{n}.test/"), Loopback)
+                .load(&url("/between"), ResourceKind::Stylesheet)
+                .expect("the load of a page in between");
+        }
+        let shown = tab.show(&format!("{site}/"), Loopback);
+        shown
+            .load(&url("/own"), ResourceKind::Stylesheet)
+            .expect("the page's own load");
+        late.join().unwrap().expect("the late load");
+
+        let cookie = |path: &str| seen.lock().iter().find(|(p, _)| p == path).map(|(_, c)| c.clone());
+        assert_eq!(cookie("/own").as_deref(), Some("strict=1; lax=1"));
+        assert_eq!(cookie("/target").as_deref(), Some(""));
     }
 
     /// A load drops what its request registered once the reply is in, also when no tab owns
@@ -589,29 +781,23 @@ mod tests {
         });
         let io = crate::net::io_runtime::spawn_io_thread(ctx);
         let loader = BrokeredLoader::new(ZoneId::new(), None, io.subscribe());
-        let bound = BrokeredLoader {
-            navigation: Some(NavigationId::new()),
-            ..loader
-        };
 
-        let req = bound.request(
+        let req = loader.request(
             &Url::parse("data:text/plain,hello").unwrap(),
             ResourceKind::Stylesheet,
             None,
         );
         let req_id = req.req_id;
         assert!(REF_REGISTRY.request_meta(req_id).is_some());
-        assert!(matches!(bound.fetch(req), Ok(FetchResult::Buffered { .. })));
+        assert!(matches!(loader.fetch(req), Ok(FetchResult::Buffered { .. })));
         assert_eq!(REF_REGISTRY.request_meta(req_id), None);
-        assert_eq!(REF_REGISTRY.request_navigation(req_id), None);
     }
 
-    /// A load that timed out may still be queued on the I/O side, which reads its navigation
-    /// when it starts it: the load keeps what it registered, so it does not count under the
-    /// page committed by then. Once the I/O side lets go of it unanswered, which is all it does
-    /// with a load cancelled before it started, the registration goes too.
+    /// A load that timed out may still be queued on the I/O side, which reads its kind when it
+    /// starts it: the load keeps what it registered. Once the I/O side lets go of it unanswered,
+    /// which is all it does with a load cancelled before it started, the registration goes too.
     #[test]
-    fn a_timed_out_load_keeps_its_navigation_until_the_io_side_lets_go() {
+    fn a_timed_out_load_keeps_its_registration_until_the_io_side_lets_go() {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -624,16 +810,13 @@ mod tests {
 
         let mut timed_out = Vec::new();
         for tab_id in [Some(TabId::new()), None] {
-            let nav = NavigationId::new();
             let loader = BrokeredLoader {
-                navigation: Some(nav),
                 reply_timeout: Duration::from_millis(20),
                 ..BrokeredLoader::new(ZoneId::new(), tab_id, io_tx.clone())
             };
             let req = loader.request(&url, ResourceKind::Stylesheet, None);
             let req_id = req.req_id;
             assert!(matches!(loader.fetch(req), Err(LoadError::TimedOut)));
-            assert_eq!(REF_REGISTRY.request_navigation(req_id), Some(nav));
             assert_eq!(
                 REF_REGISTRY.request_meta(req_id),
                 Some((ResourceKind::Stylesheet, Initiator::Parser))
@@ -646,7 +829,7 @@ mod tests {
             drop(command);
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let registered = |id| REF_REGISTRY.request_meta(id).is_some() || REF_REGISTRY.request_navigation(id).is_some();
+        let registered = |id| REF_REGISTRY.request_meta(id).is_some();
         while timed_out.iter().any(|&id| registered(id)) {
             assert!(std::time::Instant::now() < deadline, "the registrations stay");
             std::thread::sleep(Duration::from_millis(5));
@@ -664,10 +847,7 @@ mod tests {
         let _in_rt = rt.enter();
         let (io_tx, io_rx) = tokio::sync::mpsc::unbounded_channel();
         drop(io_rx);
-        let loader = BrokeredLoader {
-            navigation: Some(NavigationId::new()),
-            ..BrokeredLoader::new(ZoneId::new(), Some(TabId::new()), io_tx)
-        };
+        let loader = BrokeredLoader::new(ZoneId::new(), Some(TabId::new()), io_tx);
 
         let req = loader.request(
             &Url::parse("http://cdn.test/a.css").unwrap(),
@@ -676,7 +856,6 @@ mod tests {
         );
         let req_id = req.req_id;
         assert!(matches!(loader.fetch(req), Err(LoadError::Failed(_))));
-        assert_eq!(REF_REGISTRY.request_navigation(req_id), None);
         assert_eq!(REF_REGISTRY.request_meta(req_id), None);
     }
 
@@ -696,10 +875,7 @@ mod tests {
                 drop(command);
             }
         });
-        let loader = BrokeredLoader {
-            navigation: Some(NavigationId::new()),
-            ..BrokeredLoader::new(ZoneId::new(), Some(TabId::new()), io_tx)
-        };
+        let loader = BrokeredLoader::new(ZoneId::new(), Some(TabId::new()), io_tx);
 
         let req = loader.request(
             &Url::parse("http://cdn.test/a.css").unwrap(),
@@ -708,7 +884,6 @@ mod tests {
         );
         let req_id = req.req_id;
         assert!(matches!(loader.fetch(req), Err(LoadError::TimedOut)));
-        assert_eq!(REF_REGISTRY.request_navigation(req_id), None);
         assert_eq!(REF_REGISTRY.request_meta(req_id), None);
     }
 

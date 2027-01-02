@@ -942,10 +942,11 @@ fn store_response_cookies_then_forward(
     inner_tx
 }
 
-/// Wrap a navigation's reply channel so the tab's identity records where the
-/// response came from - the connection's peer, not a fresh lookup of the host,
-/// which a rebinding DNS server could answer differently - before the requester
-/// sees it. A failed navigation records nothing.
+/// Wrap a navigation's reply channel so the tab's identity records the
+/// document that arrived and where the response came from - the connection's
+/// peer, not a fresh lookup of the host, which a rebinding DNS server could
+/// answer differently - before the requester sees it. A failed navigation
+/// records nothing.
 fn record_document_space_then_forward(
     tab_identities: Arc<crate::net::tab_identity::TabIdentityRegistry>,
     tab_id: crate::tab::TabId,
@@ -960,6 +961,8 @@ fn record_document_space_then_forward(
         };
         if let Some(meta) = result.meta() {
             let space = crate::net::ssrf::space_of_response(&meta.final_url, meta.peer_addr);
+            let reference = RequestReference::Navigation(navigation);
+            tab_identities.note_document(tab_id, reference, meta.final_url.clone());
             tab_identities.record_navigation(tab_id, navigation, space);
         }
         let _ = reply_tx.send(result);
@@ -1143,8 +1146,8 @@ fn spawn_io_thread_with(
                                 let _ = reply_tx.send(FetchResult::Error(closed));
                                 continue;
                             }
-                            // A request made on a tab's behalf through the broker (a
-                            // renderer's subresource) names a document of the loader's
+                            // A request made on a tab's behalf through a brokered loader
+                            // bound to no navigation names a document of the loader's
                             // own; which tab that is, is known here and nowhere below.
                             // Recorded now, so the request's observer finds the tab.
                             if let Some(tab) = tab_id {
@@ -2668,7 +2671,6 @@ mod tests {
                 .build();
             let req_id = req.req_id;
             REF_REGISTRY.register_request(req_id, ResourceKind::Document, Initiator::Navigation);
-            REF_REGISTRY.register_navigation(req_id, nav);
             let (_handle, reply) = submit_to_io(zone, Some(crate::tab::TabId::new()), req, io.subscribe(), None)
                 .await
                 .unwrap();
@@ -2678,8 +2680,47 @@ mod tests {
                 "{url}: {got:?}"
             );
             assert_eq!(REF_REGISTRY.request_meta(req_id), None, "{url}");
-            assert_eq!(REF_REGISTRY.request_navigation(req_id), None, "{url}");
         }
+        io.shutdown().await;
+    }
+
+    /// The response of a navigation records its document: what the fetcher still does under the
+    /// navigation's reference, as revalidating a stale answer, keeps the cookies of its page.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_navigations_response_records_its_document() {
+        use crate::engine::types::NavigationId;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = url::Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.read(&mut [0u8; 4096]).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi")
+                .await;
+        });
+        let ctx = test_engine_ctx();
+        let (tab, nav) = (crate::tab::TabId::new(), NavigationId::new());
+        let jar: crate::cookies::CookieJarHandle = crate::cookies::DefaultCookieJar::new().into();
+        ctx.tab_identities.register(tab, jar, Default::default());
+        ctx.tab_identities.start_navigation(tab, nav, None);
+        let io = spawn_io_thread(ctx.clone());
+        let zone = ZoneId::new();
+        register(&io, zone, DnsCache::Off);
+
+        let reference = RequestReference::Navigation(nav);
+        let req = FetchRequest::builder(http::Method::GET, url.clone())
+            .with_reference(REF_REGISTRY.to_net(reference))
+            .with_kind(gosub_sonar::net::types::ResourceKind::Primary)
+            .build();
+        let (_handle, reply) = submit_to_io(zone, Some(tab), req, io.subscribe(), None).await.unwrap();
+        let got = timeout(Duration::from_secs(10), reply).await;
+        assert!(matches!(&got, Ok(Ok(result)) if result.meta().is_some()), "{got:?}");
+
+        let identity = ctx.tab_identities.get(tab).unwrap();
+        assert!(identity.remembers(reference));
+        assert_eq!(identity.cookie_document(Some(reference), None), Some(&url));
         io.shutdown().await;
     }
 
@@ -2715,14 +2756,12 @@ mod tests {
             .build();
         let req_id = req.req_id;
         REF_REGISTRY.register_request(req_id, ResourceKind::Document, Initiator::Navigation);
-        REF_REGISTRY.register_navigation(req_id, nav);
         let (_handle, reply) = submit_to_io(zone, Some(crate::tab::TabId::new()), req, io.subscribe(), None)
             .await
             .unwrap();
         let got = timeout(Duration::from_secs(10), reply).await;
         assert!(matches!(got, Ok(Ok(FetchResult::Error(NetError::Other(_))))), "{got:?}");
         assert_eq!(REF_REGISTRY.request_meta(req_id), None);
-        assert_eq!(REF_REGISTRY.request_navigation(req_id), None);
         io.shutdown().await;
     }
 
