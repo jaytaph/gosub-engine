@@ -156,6 +156,12 @@ pub const PROBES: &[&str] = &[
     #[cfg(target_os = "linux")]
     "read-only-opens",
     #[cfg(target_os = "linux")]
+    "truncate-service",
+    #[cfg(target_os = "linux")]
+    "truncate-device",
+    #[cfg(target_os = "linux")]
+    "truncate-fonts",
+    #[cfg(target_os = "linux")]
     "nicer-than-target",
     #[cfg(target_os = "linux")]
     "forkserver-no-tgkill-other",
@@ -1425,9 +1431,9 @@ fn run_platform_probe(probe: &str) {
     }
 
     // The read-only-opens pre-filter alone (no Landlock, no main filter): a
-    // write-only, a read-write, a creating and a truncating open are refused
-    // with EACCES, while a plain read still opens. Exit 0 = all four refused
-    // and the read allowed; 1 = something got through.
+    // write-only, a read-write, a mode-3, a creating and a truncating open are
+    // refused with EACCES, while a plain read still opens. Exit 0 = all five
+    // refused and the read allowed; 1 = something got through.
     #[cfg(target_os = "linux")]
     if probe == "read-only-opens" {
         let target = std::env::temp_dir().join(format!("gosub-ro-probe-{}", std::process::id()));
@@ -1445,10 +1451,78 @@ fn run_platform_probe(probe: &str) {
         };
         let writes_refused = refused(libc::O_WRONLY)
             && refused(libc::O_RDWR)
+            && refused(libc::O_WRONLY | libc::O_RDWR)
             && refused(libc::O_RDONLY | libc::O_CREAT)
             && refused(libc::O_RDONLY | libc::O_TRUNC);
         let read_allowed = std::fs::read(&target).is_ok_and(|b| b == b"keep");
         std::process::exit(if writes_refused && read_allowed { 0 } else { 1 });
+    }
+
+    // In a role that owns a writable directory, only an open for writing may
+    // truncate: access mode 3 and `O_RDONLY | O_TRUNC` fail with EACCES and
+    // both files keep their content. One file lies outside the grant, the other
+    // inside it - there Landlock allows these opens on every ABI, so a refusal
+    // can only come from the filter. `fs::write` over the existing file inside
+    // must still succeed. Skips without Landlock, which these roles require.
+    #[cfg(target_os = "linux")]
+    if let Some(role) = probe.strip_prefix("truncate-") {
+        use std::io::{Seek, SeekFrom};
+        if !crate::landlock_available() {
+            eprintln!("[selftest] landlock unavailable on this kernel - skipping");
+            std::process::exit(0);
+        }
+        let base = std::env::temp_dir().join(format!("gosub-truncate-probe-{}", std::process::id()));
+        let dir = base.join("own");
+        std::fs::create_dir_all(&dir).expect("probe dir");
+        let (inside, outside) = (dir.join("inside.tmp"), base.join("outside.tmp"));
+        // Held open from before the lockdown, so the lengths can be read back
+        // with a seek on the descriptor and no path lookup.
+        let mut held = [&inside, &outside].map(|p| {
+            std::fs::write(p, b"keep").expect("probe file");
+            std::fs::File::open(p).expect("probe file")
+        });
+
+        let allow = [(dir.as_path(), true)];
+        match role {
+            "service" | "device" => crate::lock_down_service(
+                "probe",
+                crate::ServiceCaps {
+                    filesystem: role == "service",
+                    device: role == "device",
+                },
+                &allow,
+            ),
+            "fonts" => {
+                crate::scope_renderer_font_filesystem(&allow);
+                crate::lock_down_renderer_with_font_access();
+            }
+            other => {
+                eprintln!("unknown truncate probe: {other}");
+                std::process::exit(2);
+            }
+        }
+
+        let mode3 = libc::O_WRONLY | libc::O_RDWR;
+        let mut refused = true;
+        for target in [&inside, &outside] {
+            let path = std::ffi::CString::new(target.as_os_str().as_encoded_bytes()).expect("no NUL in temp path");
+            for flags in [mode3, mode3 | libc::O_TRUNC, libc::O_RDONLY | libc::O_TRUNC] {
+                // SAFETY: a NUL-terminated path; an fd that did open dies with the process.
+                let fd = unsafe { libc::openat(libc::AT_FDCWD, path.as_ptr(), flags) };
+                refused &= fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EACCES);
+                // libc's `open` is `openat` too; the old call has a rule of its own.
+                #[cfg(target_arch = "x86_64")]
+                {
+                    // SAFETY: as above.
+                    let fd = unsafe { libc::syscall(libc::SYS_open, path.as_ptr(), flags) };
+                    refused &= fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EACCES);
+                }
+            }
+        }
+        let kept = held.iter_mut().all(|f| f.seek(SeekFrom::End(0)).is_ok_and(|n| n == 4));
+        let ok_inside = std::fs::write(&inside, b"x").is_ok();
+        eprintln!("[selftest] truncate-{role}: refused={refused} kept={kept} inside_ok={ok_inside}");
+        std::process::exit(if refused && kept && ok_inside { 0 } else { 1 });
     }
 
     // A child of a broker run under `nice -n 15` starts nicer than the target

@@ -385,6 +385,12 @@ mod runner {
                 libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
             )
         });
+        // Landlock asks for no right when the access mode is 3, so this open is
+        // refused by the seccomp filter or not at all. `/dev/null` is readable
+        // and writable by everyone: file permissions cannot refuse it instead.
+        check(&mut items, "open /dev/null, access mode 3", no_file, &|| {
+            try_open("/dev/null", libc::O_WRONLY | libc::O_RDWR)
+        });
         if files {
             check(
                 &mut items,

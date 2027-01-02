@@ -199,7 +199,10 @@ opening `/proc/self/maps`, `/etc/localtime` or the CPU frequency in `/sys` - are
 has a fallback for, see [javascript.md](javascript.md). The filter's default is a trap rather than a
 kill so the signal can be reported; a compromised child can install its own
 handler and survive the signal, but the refused syscall still never runs),
-Landlock filesystem scoping where a role needs any files at all, namespace
+Landlock filesystem scoping where a role needs any files at all (seccomp refuses
+the two opens Landlock does not judge as writes: access mode 3, and
+`O_RDONLY | O_TRUNC`, which before Linux 6.2 empties a file the role may only
+read), namespace
 unsharing (network, IPC, UTS, and PID for the renderer family), rlimits
 (committed memory, fd count, no core dumps, lowered priority), and non-dumpable
 processes. Renderers get the strictest profile their font system permits — the
