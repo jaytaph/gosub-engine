@@ -6420,6 +6420,19 @@ fn engine_remote_hidden_tab<F: FontSystem + Default>() -> i32 {
                 }
             }
             println!("shown again, its page was loaded in a new renderer");
+
+            // With no tab on screen nothing draws, and the limit still holds.
+            let _ = tabs[0].send(TabCommand::SuspendDrawing).await;
+            let _ = tabs[1].send(TabCommand::SuspendDrawing).await;
+            let tight = Setting::UInt(1);
+            if let Err(e) = engine.settings().set("renderer.process.memory_budget_bytes", tight) {
+                eprintln!("could not lower the limit: {e}");
+                return 1;
+            }
+            if !until("both renderers to go", &|| pool.snapshot().is_empty()).await {
+                return 1;
+            }
+            println!("with both tabs hidden, both renderers went");
             engine.close_zone(zone).await;
             let _ = engine.shutdown().await;
             0

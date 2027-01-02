@@ -270,7 +270,7 @@ impl RendererPool {
 
     /// Shut down the renderers of the tabs hidden longest while all together use more than the
     /// limit. Not one that is in use, nor that of a tab on screen. Looks once a second.
-    fn enforce_memory_limit(&self) {
+    pub(crate) fn enforce_memory_limit(&self) {
         if !due(&self.last_limit_check, Duration::from_secs(1)) {
             return;
         }
