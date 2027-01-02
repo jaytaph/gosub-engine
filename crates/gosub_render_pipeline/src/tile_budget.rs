@@ -55,6 +55,11 @@ pub struct TileBudget {
     state: Mutex<BudgetState>,
 }
 
+/// Stamps kept for positions that have no tile in a composite pass. A tile parked outside the
+/// window keeps its age that way while its pixels are cached; the bound is for a remotely rendered
+/// page, where [`TileBudget::enforce`] never runs and the renderer picks the positions.
+const MAX_STALE_STAMPS: usize = 4096;
+
 /// Viewports rasterized on each side of the viewport, so scrolling reveals ready tiles.
 pub const RASTER_MARGIN_VIEWPORTS: f64 = 1.0;
 
@@ -205,6 +210,10 @@ impl TileBudget {
                 continue;
             }
             st.last_used.insert(baked_pos_key(tile), tick);
+        }
+        if st.last_used.len() > tiles.len() + MAX_STALE_STAMPS {
+            let live: HashSet<TilePosKey> = tiles.iter().map(baked_pos_key).collect();
+            st.last_used.retain(|k, _| live.contains(k));
         }
     }
 
@@ -476,6 +485,21 @@ mod tests {
         assert!(has_tile_at(&tiles, 4256.0), "most recently composited must survive");
         assert!(!has_tile_at(&tiles, 4512.0), "never-composited goes first");
         assert!(!has_tile_at(&tiles, 4000.0));
+    }
+
+    /// A remotely rendered page is composited and never enforced: tiles that are somewhere else
+    /// on each pass do not pile up stamps, and the tiles of the last pass keep theirs.
+    #[test]
+    fn composite_passes_do_not_pile_up_stamps() {
+        let budget = TileBudget::new();
+        let mut tiles = [tile(0.0, 0.0, 0), tile(TILE, 0.0, 0)];
+        for pass in 0..MAX_STALE_STAMPS as u64 {
+            tiles.iter_mut().for_each(|t| t.layer_id = pass);
+            budget.touch_composited(&tiles, 0.0, 0.0, 2.0 * TILE, TILE, 1.0);
+            let st = budget.state.lock();
+            assert!(st.last_used.len() <= tiles.len() + MAX_STALE_STAMPS, "pass {pass}");
+            assert!(tiles.iter().all(|t| st.last_used.contains_key(&baked_pos_key(t))));
+        }
     }
 
     #[test]
