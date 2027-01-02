@@ -1,7 +1,7 @@
 //! The broker's side of the network process: spawn it, talk to it, notice when
 //! it dies.
 
-use crate::net::dns_fallback::{DnsFallbackAnswer, DnsFallbackPrompt};
+use crate::net::dns_fallback::{question_of, question_tag, DnsFallbackAnswer, DnsFallbackPrompt};
 use crate::net::emitter::NetObserver;
 use crate::net::fetcher::FetcherSettings;
 use crate::net::process::declared::{self, Declared};
@@ -13,6 +13,7 @@ use crate::net::protocols::known_hosts::RequestPins;
 use crate::net::ssrf::AddressSpace;
 use crate::net::types::NetError;
 use gosub_ipc::{Endpoint, EndpointTx};
+use gosub_sonar::net::transport::FailedName;
 use gosub_sonar::{TransportError, TransportErrorKind};
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -342,7 +343,7 @@ impl ReportedRequest {
             | FetchOutcome::CertificateChanged { message, .. }
             | FetchOutcome::IdentityAsked { message, .. } => self.fail(message),
             FetchOutcome::TooLarge { max } => self.fail(&NetError::BodyTooLarge { max: *max }.to_string()),
-            FetchOutcome::NotResolved { kind, message } => self.fail_as(crate::engine::LoadError::Dns {
+            FetchOutcome::NotResolved { kind, message, .. } => self.fail_as(crate::engine::LoadError::Dns {
                 kind: *kind,
                 message: message.clone(),
             }),
@@ -1517,10 +1518,24 @@ impl NetProcess {
                 headers,
                 ..
             } => (status_text, final_url, headers),
-            FetchOutcome::Error(message)
-            | FetchOutcome::Failed { message, .. }
-            | FetchOutcome::NotResolved { message, .. } => {
+            FetchOutcome::Error(message) | FetchOutcome::Failed { message, .. } => {
                 *message = cut_string(std::mem::take(message), MAX_EVENT_STRING);
+                return reply;
+            }
+            FetchOutcome::NotResolved {
+                message,
+                name,
+                waits_for,
+                ..
+            } => {
+                for text in [Some(message), name.as_mut()].into_iter().flatten() {
+                    *text = cut_string(std::mem::take(text), MAX_EVENT_STRING);
+                }
+                // The server cut as in the question and the pending note, so they still match.
+                *waits_for = waits_for.take().and_then(|tag| {
+                    let (server, reason) = question_of(&tag)?;
+                    Some(question_tag(&cut_string(server, MAX_EVENT_STRING), reason))
+                });
                 return reply;
             }
             FetchOutcome::TooLarge { .. } => return reply,
@@ -1691,9 +1706,18 @@ pub fn outcome_to_result(reply: NetReply) -> Result<crate::net::types::FetchResu
         | FetchOutcome::Failed { message: e, .. }
         | FetchOutcome::CertificateChanged { message: e, .. } => return Err(net_error(e)),
         FetchOutcome::TooLarge { max } => return Err(NetError::BodyTooLarge { max }),
-        FetchOutcome::NotResolved { kind, message } => {
+        FetchOutcome::NotResolved {
+            kind,
+            message,
+            name,
+            proxy,
+            waits_for,
+            ..
+        } => {
             let mut error = TransportError::new(TransportErrorKind::Connect, message);
             error.dns = Some(kind.to_net());
+            error.dns_name = name.map(if proxy { FailedName::Proxy } else { FailedName::Host });
+            error.dns_waits_for = waits_for;
             return Err(NetError::Transport(error));
         }
         // Checked where the reply was received (`plausible_reply`).
@@ -1949,9 +1973,14 @@ mod tests {
             }
         }
 
+        let reason = gosub_dns::FallbackReason::Unreachable;
         let wire = serde_json::to_vec(&FetchOutcome::NotResolved {
             kind: DnsFailureKind::Misconfigured,
             message: "x".repeat(MAX_EVENT_STRING * 2),
+            name: Some("n".repeat(MAX_EVENT_STRING * 2)),
+            proxy: true,
+            waits_for: Some(question_tag(&"q".repeat(MAX_EVENT_STRING * 2), reason)),
+            certificates: Vec::new(),
         })
         .unwrap();
         let reply = NetProcess::plausible_reply(
@@ -1968,6 +1997,12 @@ mod tests {
             matches!(error, LoadError::Dns { kind: DnsFailureKind::Misconfigured, message }
                 if message.len() == MAX_EVENT_STRING)
         };
+        let FetchOutcome::NotResolved { name, waits_for, .. } = &reply.outcome else {
+            panic!("another outcome");
+        };
+        assert_eq!(name.as_ref().map(String::len), Some(MAX_EVENT_STRING));
+        let question = waits_for.as_deref().and_then(question_of);
+        assert_eq!(question, Some(("q".repeat(MAX_EVENT_STRING), reason)));
         let seen = Arc::new(Failure::default());
         ReportedRequest::new(seen.clone(), "https://site.test/".into(), 0).finish(&reply.outcome);
         assert!(
@@ -1975,7 +2010,14 @@ mod tests {
             "the observer heard another error"
         );
         match outcome_to_result(reply) {
-            Err(error) => assert!(is_it(&LoadError::from(&error)), "the request got another error"),
+            Err(error) => {
+                assert!(is_it(&LoadError::from(&error)), "the request got another error");
+                let NetError::Transport(error) = error else {
+                    panic!("{error:?}");
+                };
+                assert!(matches!(error.dns_name, Some(FailedName::Proxy(_))));
+                assert!(error.dns_waits_for.is_some());
+            }
             Ok(_) => panic!("a failed lookup is no response"),
         }
     }
@@ -2301,7 +2343,13 @@ mod tests {
                     })
                     .unwrap();
                 let (tab, mut commands) = tokio::sync::mpsc::channel(4);
-                let error = format!("host a.test did not resolve: {}", gosub_dns::FALLBACK_PENDING);
+                let error = crate::net::ssrf::unresolved(
+                    FailedName::Host("a.test".into()),
+                    &gosub_dns::ResolveError::FallbackPending {
+                        server: servers[0].into(),
+                        reason: gosub_dns::FallbackReason::Unreachable,
+                    },
+                );
                 let (tab_id, nav_id) = (TabId::new(), NavigationId::new());
                 until(&what, || {
                     let failed = FailedTab {
@@ -2401,6 +2449,22 @@ mod tests {
             stream_end: None,
             redirects: None,
         };
+        let not_resolved = |certificates: Vec<SeenCertificate>| NetReply {
+            outcome: FetchOutcome::NotResolved {
+                kind: crate::net::DnsFailureKind::NotFound,
+                message: String::new(),
+                name: None,
+                proxy: false,
+                waits_for: None,
+                certificates,
+            },
+            ring: None,
+            stream_end: None,
+            redirects: None,
+        };
+        assert!(!refused(not_resolved(vec![seen("h", &pin); most])));
+        assert!(refused(not_resolved(vec![seen("h", &pin); most + 1])));
+        assert!(refused(not_resolved(vec![seen("h", "nope")])));
         assert!(!refused(failed(vec![seen("h", &pin)])));
         assert!(refused(failed(vec![seen("h", "nope")])));
         assert!(!refused(asked(vec![seen("h", &pin)])));

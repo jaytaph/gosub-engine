@@ -60,8 +60,8 @@
 use crate::net::detail::DnsSource;
 pub use gosub_dns::parse_ip_literal;
 use gosub_sonar::net::dns::{DnsAnswer, DnsFailure, Lookup};
-use gosub_sonar::net::transport::DnsFailureKind;
-use gosub_sonar::{DnsError, DnsResolver, Resolving};
+use gosub_sonar::net::transport::{DnsFailureKind, FailedName};
+use gosub_sonar::{DnsError, DnsResolver, NetError, Resolving, TransportError, TransportErrorKind};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use url::Url;
@@ -367,10 +367,7 @@ impl DnsResolver for ReachPolicy {
             if policy.proxies.looked_up_as(&host) {
                 return match policy.lookup_proxy(&host).await {
                     Ok(answer) => Ok(reported(answer)),
-                    Err(e) => Err(DnsFailure::new(
-                        failure_kind(&e),
-                        format!("the proxy {host} did not resolve: {e}"),
-                    )),
+                    Err(e) => Err(failed_lookup(&FailedName::Proxy(host), &e)),
                 };
             }
             match policy.lookup(&host).await {
@@ -379,10 +376,7 @@ impl DnsResolver for ReachPolicy {
                     DnsFailureKind::Refused,
                     format!("host {host} resolves to {ip}, which is {category} (private network policy)"),
                 )),
-                Err(Refused::Unresolved(e)) => Err(DnsFailure::new(
-                    failure_kind(&e),
-                    format!("host {host} did not resolve: {e}"),
-                )),
+                Err(Refused::Unresolved(e)) => Err(failed_lookup(&FailedName::Host(host), &e)),
             }
         })
     }
@@ -406,8 +400,36 @@ fn failure_kind(error: &gosub_dns::ResolveError) -> DnsFailureKind {
         E::Blocked => DnsFailureKind::Blocked,
         E::Timeout => DnsFailureKind::Timeout,
         E::Misconfigured(_) => DnsFailureKind::Misconfigured,
+        E::FallbackPending { .. } => DnsFailureKind::WaitsForUser,
         _ => DnsFailureKind::Other,
     }
+}
+
+/// The failed lookup of `name` as gosub-sonar takes it, with the question it waits for.
+fn failed_lookup(name: &FailedName, error: &gosub_dns::ResolveError) -> DnsFailure {
+    let whose = match name {
+        FailedName::Proxy(_) => "the proxy",
+        _ => "host",
+    };
+    let text = format!("{whose} {} did not resolve: {error}", name.as_str());
+    let failure = DnsFailure::new(failure_kind(error), text);
+    match error {
+        gosub_dns::ResolveError::FallbackPending { server, reason } => {
+            failure.with_waits_for(crate::net::dns_fallback::question_tag(server, *reason))
+        }
+        _ => failure,
+    }
+}
+
+/// The failed lookup of `name` as the error gosub-sonar gives for one, for a protocol it does
+/// not speak.
+pub(crate) fn unresolved(name: FailedName, error: &gosub_dns::ResolveError) -> NetError {
+    let failure = failed_lookup(&name, error);
+    let mut failed = TransportError::new(TransportErrorKind::Connect, failure.to_string());
+    failed.dns = Some(failure.kind);
+    failed.dns_waits_for = failure.waits_for;
+    failed.dns_name = Some(name);
+    NetError::Transport(failed)
 }
 
 /// Where a URL's host lives, as the private-network policy sees it: the
@@ -971,7 +993,7 @@ mod tests {
             (E::Misconfigured("dns.mode: bad".into()), K::Misconfigured),
             (E::InvalidName, K::Other),
             (E::Upstream("refused".into()), K::Other),
-            (fallback, K::Other),
+            (fallback, K::WaitsForUser),
         ] {
             let inner = FakeDns::failing(error.clone());
             let policy = policy(&inner, AddressSpace::Public).with_proxies(proxies("http://proxy.test:3128"));
@@ -982,6 +1004,10 @@ mod tests {
                 let failure = DnsResolver::lookup(&policy, host).await.unwrap_err();
                 assert_eq!(failure.kind, kind, "{host}: {error:?}");
                 assert_eq!(failure.to_string(), text);
+                let question =
+                    crate::net::dns_fallback::question_tag("dns.test", gosub_dns::FallbackReason::Unreachable);
+                let waits = kind == K::WaitsForUser;
+                assert_eq!(failure.waits_for, waits.then_some(question), "{host}: {error:?}");
                 assert_eq!(policy.resolve(host).await.unwrap_err().to_string(), text);
             }
         }

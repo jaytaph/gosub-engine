@@ -18,6 +18,7 @@ use crate::net::types::{FetchRequest, FetchResult, NetError, RequestBody};
 use crate::zone::DnsCache;
 use gosub_ipc::Endpoint;
 use gosub_sonar::net::tls::TlsError;
+use gosub_sonar::net::transport::FailedName;
 use gosub_sonar::TransportError;
 use http::Method;
 use parking_lot::Mutex;
@@ -822,11 +823,7 @@ async fn perform_protocol(
                 presented: asked.presented,
                 certificates,
             },
-            None if certificates.is_empty() => failure(&e),
-            None => FetchOutcome::Failed {
-                message: e.to_string(),
-                certificates,
-            },
+            None => failure(&e, certificates),
         },
         FetchResult::Stream { .. } => FetchOutcome::Error(format!("{} answered with a stream", protocol.scheme())),
     })
@@ -946,7 +943,7 @@ async fn perform_inner(
                 Err(e) => done(FetchOutcome::Error(format!("could not set up a body stream: {e}"))),
             }
         }
-        Ok(FetchResult::Error(e)) => done(failure(&e)),
+        Ok(FetchResult::Error(e)) => done(failure(&e, Vec::new())),
         Err(_) => done(FetchOutcome::Error("the fetcher dropped the request".into())),
     }
 }
@@ -1034,10 +1031,12 @@ impl gosub_dns::AskFallback for LinkAsker {
 }
 
 /// A failed request for the reply to the broker: its text, but the size limit and a failed DNS
-/// lookup as themselves.
-fn failure(e: &NetError) -> FetchOutcome {
+/// lookup as themselves. `certificates` are those first visits showed on the way.
+fn failure(e: &NetError, certificates: Vec<SeenCertificate>) -> FetchOutcome {
     if let NetError::Transport(TransportError {
         dns: Some(kind),
+        dns_name: name,
+        dns_waits_for: waits_for,
         message,
         ..
     }) = e
@@ -1045,9 +1044,17 @@ fn failure(e: &NetError) -> FetchOutcome {
         return FetchOutcome::NotResolved {
             kind: crate::net::DnsFailureKind::from_net(*kind),
             message: message.clone(),
+            name: name.as_ref().map(|name| name.as_str().to_string()),
+            proxy: matches!(name, Some(FailedName::Proxy(_))),
+            waits_for: waits_for.clone(),
+            certificates,
         };
     }
     match e {
+        e if !certificates.is_empty() => FetchOutcome::Failed {
+            message: e.to_string(),
+            certificates,
+        },
         NetError::BodyTooLarge { max } => FetchOutcome::TooLarge { max: *max },
         e => FetchOutcome::Error(e.to_string()),
     }
@@ -1426,22 +1433,59 @@ mod reply_tests {
 
         let mut lookup = TransportError::new(TransportErrorKind::Connect, "no such host");
         assert!(matches!(
-            failure(&NetError::Transport(lookup.clone())),
+            failure(&NetError::Transport(lookup.clone()), Vec::new()),
             FetchOutcome::Error(e) if e.contains("no such host")
         ));
         lookup.dns = Some(DnsFailureKind::NotFound);
         assert!(matches!(
-            failure(&NetError::Transport(lookup)),
-            FetchOutcome::NotResolved { kind: crate::net::DnsFailureKind::NotFound, message } if message == "no such host"
+            failure(&NetError::Transport(lookup), Vec::new()),
+            FetchOutcome::NotResolved { kind: crate::net::DnsFailureKind::NotFound, message, .. } if message == "no such host"
         ));
         assert!(matches!(
-            failure(&NetError::BodyTooLarge { max: 1024 }),
+            failure(&NetError::BodyTooLarge { max: 1024 }, Vec::new()),
             FetchOutcome::TooLarge { max: 1024 }
         ));
         assert!(matches!(
-            failure(&NetError::Timeout("read idle timeout".into())),
+            failure(&NetError::Timeout("read idle timeout".into()), Vec::new()),
             FetchOutcome::Error(e) if e.contains("read idle timeout")
         ));
+    }
+
+    /// A failed lookup keeps its name, whose it is, the question it waits for, and the
+    /// certificates of the servers on the way to it.
+    #[test]
+    fn a_failed_lookup_goes_to_the_broker_with_its_name_and_question() {
+        use crate::net::process::protocol::SeenCertificate;
+        use gosub_sonar::net::transport::FailedName;
+
+        let waits = gosub_dns::ResolveError::FallbackPending {
+            server: "dns.test".into(),
+            reason: gosub_dns::FallbackReason::Unreachable,
+        };
+        for (name, of_proxy) in [
+            (FailedName::Host("a.test".into()), false),
+            (FailedName::Proxy("a.test".into()), true),
+        ] {
+            let seen = SeenCertificate {
+                host: "first.test".into(),
+                port: 1965,
+                pin: "pin".into(),
+            };
+            let FetchOutcome::NotResolved {
+                name,
+                proxy,
+                waits_for,
+                certificates,
+                ..
+            } = failure(&crate::net::ssrf::unresolved(name, &waits), vec![seen])
+            else {
+                panic!("not a failed lookup");
+            };
+            assert_eq!((name.as_deref(), proxy), (Some("a.test"), of_proxy));
+            let question = crate::net::dns_fallback::question_tag("dns.test", gosub_dns::FallbackReason::Unreachable);
+            assert_eq!(waits_for, Some(question));
+            assert_eq!(certificates[0].host, "first.test");
+        }
     }
 
     /// The vault is given every `Set-Cookie` that reads as text, a non-ASCII

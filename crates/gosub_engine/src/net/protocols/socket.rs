@@ -25,8 +25,10 @@
 
 use crate::net::protocols::socks::{self, Proxies, Proxy};
 use crate::net::protocols::{BodyStream, Protocol};
-use crate::net::ssrf::{classify_ip, name_verdict, parse_ip_literal, AddressSpace, ReachPolicy, Refused};
+use crate::net::ssrf::{classify_ip, name_verdict, parse_ip_literal, unresolved, AddressSpace, ReachPolicy, Refused};
 use crate::net::types::NetError;
+use gosub_dns::ResolveError;
+use gosub_sonar::net::transport::FailedName;
 use gosub_sonar::net::types::BlockReason;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -141,21 +143,18 @@ pub async fn resolve_with(
     // `localhost` are answered by `gosub_dns::lookup` itself, never by an upstream.
     let answer = tokio::time::timeout(CONNECT_TIMEOUT, policy.lookup(host))
         .await
-        .map_err(|_| NetError::Timeout(format!("resolving {host}")))?;
+        .unwrap_or(Err(Refused::Unresolved(ResolveError::Timeout)));
     match answer {
         Ok(answer) => Ok(Destination::Direct(
             answer.addrs.into_iter().map(|addr| with_port(addr, port)).collect(),
         )),
         Err(Refused::Beyond { ip, category }) => {
             log::warn!("refusing {url}: {host} is at {ip}, which is {category} (private network policy)");
-            Err(blocked(BlockReason::UrlPolicy, url))
+            Err(blocked(beyond_reach(host), url))
         }
         // Blocked in the override table: a refusal, so a gopher item is not fetched from a mirror.
-        Err(Refused::Unresolved(gosub_dns::ResolveError::Blocked)) => Err(blocked(BlockReason::UrlPolicy, url)),
-        Err(Refused::Unresolved(gosub_dns::ResolveError::Timeout)) => {
-            Err(NetError::Timeout(format!("resolving {host}")))
-        }
-        Err(Refused::Unresolved(e)) => Err(invalid(format!("host {host} did not resolve: {e}"))),
+        Err(Refused::Unresolved(ResolveError::Blocked)) => Err(blocked(BlockReason::UrlPolicy, url)),
+        Err(Refused::Unresolved(e)) => Err(unresolved(FailedName::Host(host.to_string()), &e)),
     }
 }
 
@@ -165,11 +164,8 @@ pub async fn resolve_with(
 async fn locate(proxy: &Proxy, policy: &ReachPolicy) -> Result<Vec<SocketAddr>, NetError> {
     let answer = tokio::time::timeout(CONNECT_TIMEOUT, policy.lookup_proxy(&proxy.host))
         .await
-        .map_err(|_| NetError::Timeout(format!("resolving the proxy {proxy}")))?
-        .map_err(|e| match e {
-            gosub_dns::ResolveError::Timeout => NetError::Timeout(format!("resolving the proxy {proxy}")),
-            e => invalid(format!("the proxy {proxy} did not resolve: {e}")),
-        })?;
+        .unwrap_or(Err(ResolveError::Timeout))
+        .map_err(|e| unresolved(FailedName::Proxy(proxy.host.clone()), &e))?;
     Ok(answer
         .addrs
         .into_iter()
@@ -454,10 +450,22 @@ fn check_reach(addr: SocketAddr, reach: AddressSpace, url: &Url, host: &str) -> 
                 "refusing {url}: {host} is at {}, which is {category} (private network policy)",
                 addr.ip()
             );
-            return Err(blocked(BlockReason::UrlPolicy, url));
+            return Err(blocked(beyond_reach(host), url));
         }
     }
     Ok(())
+}
+
+/// The reason a `host` beyond the reach is refused for, the same as for http: an address and
+/// `localhost` are refused by the URL, any other name by what it resolves to.
+fn beyond_reach(host: &str) -> BlockReason {
+    let by_url = parse_ip_literal(host).is_some()
+        || matches!(gosub_dns::Host::parse(host), Ok(gosub_dns::Host::Name(name)) if name.is_localhost());
+    if by_url {
+        BlockReason::UrlPolicy
+    } else {
+        BlockReason::DnsPolicy
+    }
 }
 
 pub fn blocked(reason: BlockReason, url: &Url) -> NetError {
@@ -481,6 +489,7 @@ mod tests {
     use crate::net::fake_dns::FakeDns;
     use crate::net::protocols::{ProtocolError, ProtocolRequest, ProtocolResponse};
     use async_trait::async_trait;
+    use gosub_sonar::net::transport::DnsFailureKind as K;
 
     /// The system resolver behind the policy for `reach`.
     fn system(reach: AddressSpace) -> ReachPolicy {
@@ -584,7 +593,7 @@ mod tests {
         assert!(matches!(
             err,
             NetError::Blocked {
-                reason: BlockReason::UrlPolicy,
+                reason: BlockReason::DnsPolicy,
                 ..
             }
         ));
@@ -610,14 +619,17 @@ mod tests {
         Proxies::from_env(|name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone()))
     }
 
-    fn refused_by_policy(err: &NetError) -> bool {
-        matches!(
-            err,
-            NetError::Blocked {
-                reason: BlockReason::UrlPolicy,
-                ..
-            }
-        )
+    /// Asserts that `err` is the failed lookup of `name`, and gives what it waits for.
+    fn assert_unresolved(err: &NetError, kind: K, name: FailedName) -> Option<String> {
+        let NetError::Transport(failed) = err else {
+            panic!("{err:?}");
+        };
+        assert_eq!((failed.dns, &failed.dns_name), (Some(kind), &Some(name)));
+        failed.dns_waits_for.clone()
+    }
+
+    fn refused_by(reason: BlockReason, err: &NetError) -> bool {
+        matches!(err, NetError::Blocked { reason: by, .. } if *by == reason)
     }
 
     /// A server on loopback answering one connection with `reply` after the request line.
@@ -692,7 +704,7 @@ mod tests {
         let err = resolve_with(&On70, &url, "direct.test", 70, &policy, &proxies)
             .await
             .unwrap_err();
-        assert!(refused_by_policy(&err), "{err:?}");
+        assert!(refused_by(BlockReason::DnsPolicy, &err), "{err:?}");
         assert_eq!(dns.asked_for()[1..], [("direct.test".to_string(), Purpose::Page)]);
     }
 
@@ -707,7 +719,7 @@ mod tests {
         let err = resolve_with(&On70, &url, "slow.test", 70, &policy, &through(9, "*"))
             .await
             .unwrap_err();
-        assert!(matches!(err, NetError::Timeout(_)), "{err:?}");
+        assert_unresolved(&err, K::Timeout, FailedName::Host("slow.test".into()));
     }
 
     /// A proxy lookup that times out ends as a timeout, as a direct one does.
@@ -720,7 +732,7 @@ mod tests {
         let err = resolve_with(&On70, &url, "gopher.invalid", 70, &policy, &proxies)
             .await
             .unwrap_err();
-        assert!(matches!(err, NetError::Timeout(_)), "{err:?}");
+        assert_unresolved(&err, K::Timeout, FailedName::Proxy("slow.test".into()));
     }
 
     /// A name blocked in `dns.local.table` is refused before the proxy is looked up, let alone
@@ -743,14 +755,14 @@ mod tests {
                 let err = resolve_with(&On70, &url, host, 70, &policy, &proxies)
                     .await
                     .unwrap_err();
-                assert!(refused_by_policy(&err), "{host} {reach:?}: {err:?}");
+                assert!(refused_by(BlockReason::UrlPolicy, &err), "{host} {reach:?}: {err:?}");
             }
         }
         assert!(dns.asked_for().is_empty(), "{:?}", dns.asked_for());
     }
 
-    /// A lookup that waits for the user's answer on the DNS fallback fails in words the engine
-    /// reads the name back from, for the target and for the proxy.
+    /// A lookup that waits for the user's answer on the DNS fallback says so, for the target and
+    /// for the proxy, and which question it waits for.
     #[tokio::test]
     async fn a_lookup_that_waits_for_the_answer_names_the_name() {
         let policy = ReachPolicy::new(
@@ -764,12 +776,15 @@ mod tests {
         let none = Proxies::from_env(|_| None);
         let vars = [("ALL_PROXY", "socks5h://proxy.test:1080")];
         let proxied = Proxies::from_env(|name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string()));
-        for (proxies, name) in [(&none, "gopher.test"), (&proxied, "proxy.test")] {
+        for (proxies, name) in [
+            (&none, FailedName::Host("Gopher.Test".into())),
+            (&proxied, FailedName::Proxy("proxy.test".into())),
+        ] {
             let err = resolve_with(&On70, &url, "Gopher.Test", 70, &policy, proxies)
                 .await
                 .unwrap_err();
-            let waited = crate::net::dns_fallback::waited_on(&err.to_string());
-            assert_eq!(waited.as_deref(), Some(name), "{err}");
+            let question = crate::net::dns_fallback::question_tag("dns.test", gosub_dns::FallbackReason::Unreachable);
+            assert_eq!(assert_unresolved(&err, K::WaitsForUser, name), Some(question));
         }
     }
 
@@ -784,13 +799,8 @@ mod tests {
         let err = resolve_with(&On70, &url, "gopher.invalid", 70, &policy, &proxies)
             .await
             .unwrap_err();
-        let NetError::Io(e) = err else {
-            panic!("{err:?}");
-        };
-        assert!(
-            e.to_string().contains("the proxy gone.test:1080 did not resolve"),
-            "{e}"
-        );
+        assert_unresolved(&err, K::NotFound, FailedName::Proxy("gone.test".into()));
+        assert!(err.to_string().contains("the proxy gone.test did not resolve"), "{err}");
         assert_eq!(dns.asked_for(), [("gone.test".to_string(), gosub_dns::Purpose::Proxy)]);
     }
 
@@ -871,7 +881,7 @@ mod tests {
             let err = resolve_with(&On70, &url, host, 70, &system(AddressSpace::Public), &proxies)
                 .await
                 .unwrap_err();
-            assert!(refused_by_policy(&err), "{host}: {err:?}");
+            assert!(refused_by(BlockReason::UrlPolicy, &err), "{host}: {err:?}");
             // A destination built elsewhere is held to the reach as well.
             let destination = Destination::Proxied {
                 proxy: proxies.for_target(host, 70).unwrap().unwrap().clone(),
@@ -882,14 +892,14 @@ mod tests {
             let err = connect(&url, host, &destination, AddressSpace::Public)
                 .await
                 .unwrap_err();
-            assert!(refused_by_policy(&err), "{host}: {err:?}");
+            assert!(refused_by(BlockReason::UrlPolicy, &err), "{host}: {err:?}");
         }
         // Local reaches the local network, not loopback.
         let url = Url::parse("on70://localhost/").unwrap();
         let err = resolve_with(&On70, &url, "localhost", 70, &system(AddressSpace::Local), &proxies)
             .await
             .unwrap_err();
-        assert!(refused_by_policy(&err));
+        assert!(refused_by(BlockReason::UrlPolicy, &err));
         resolve_with(&On70, &url, "10.0.0.1", 70, &system(AddressSpace::Local), &proxies)
             .await
             .unwrap();
@@ -919,7 +929,7 @@ mod tests {
                 let err = resolve_with(&On70, &url, host, 70, &policy(reach), &named)
                     .await
                     .unwrap_err();
-                assert!(refused_by_policy(&err), "{host} {reach:?}: {err:?}");
+                assert!(refused_by(BlockReason::UrlPolicy, &err), "{host} {reach:?}: {err:?}");
                 let destination = Destination::Proxied {
                     proxy: named.for_target(host, 70).unwrap().unwrap().clone(),
                     at: vec![SocketAddr::from(([127, 0, 0, 1], port))],
@@ -927,7 +937,7 @@ mod tests {
                     port: 70,
                 };
                 let err = connect(&url, host, &destination, reach).await.unwrap_err();
-                assert!(refused_by_policy(&err), "{host} {reach:?}: {err:?}");
+                assert!(refused_by(BlockReason::UrlPolicy, &err), "{host} {reach:?}: {err:?}");
             }
             resolve_with(&On70, &url, host, 70, &policy(AddressSpace::Loopback), &named)
                 .await

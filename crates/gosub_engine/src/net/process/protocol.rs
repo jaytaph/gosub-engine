@@ -1190,10 +1190,18 @@ pub enum FetchOutcome {
     /// broker can give back the error the in-process fetcher gives. One integer.
     TooLarge { max: u64 },
     /// A name the request needed did not resolve, so the broker can give back the error the
-    /// in-process fetcher gives. `message` is that error's own text.
+    /// in-process fetcher gives. `message` is that error's own text, `name` the name, `proxy`
+    /// whether it is the proxy's, and `waits_for` the question the lookup waits for. The broker
+    /// starts a navigation again by the last three, after the user's answer.
     NotResolved {
         kind: crate::net::detail::DnsFailureKind,
         message: String,
+        name: Option<String>,
+        proxy: bool,
+        waits_for: Option<String>,
+        /// As `Ok::certificates`: an engine protocol's redirect can lead to such a name.
+        #[serde(default)]
+        certificates: Vec<SeenCertificate>,
     },
     /// An engine protocol's request failed after first visits showed certificates, which
     /// the broker pins as for `Ok`: a server that answered stays pinned.
@@ -1202,8 +1210,8 @@ pub enum FetchOutcome {
         certificates: Vec<SeenCertificate>,
     },
     /// An engine protocol's server showed another certificate than the pinned one. The
-    /// one failure with a field the broker acts on: `seen` (`CertPin` text) is what the
-    /// user may choose to trust, checked for form where the reply is received.
+    /// broker acts on `seen` (`CertPin` text): it is what the user may choose to trust,
+    /// checked for form where the reply is received.
     CertificateChanged {
         message: String,
         seen: String,
@@ -1232,8 +1240,9 @@ impl FetchOutcome {
             Self::Ok { certificates, .. }
             | Self::Failed { certificates, .. }
             | Self::CertificateChanged { certificates, .. }
-            | Self::IdentityAsked { certificates, .. } => certificates,
-            Self::Streaming { .. } | Self::Error(_) | Self::TooLarge { .. } | Self::NotResolved { .. } => &[],
+            | Self::IdentityAsked { certificates, .. }
+            | Self::NotResolved { certificates, .. } => certificates,
+            Self::Streaming { .. } | Self::Error(_) | Self::TooLarge { .. } => &[],
         }
     }
 }
@@ -1582,6 +1591,7 @@ mod tests {
             K::Timeout,
             K::Refused,
             K::Misconfigured,
+            K::WaitsForUser,
             K::Other,
         ] {
             match across(&NetEvent::DnsFailed {

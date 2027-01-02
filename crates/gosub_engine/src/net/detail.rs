@@ -331,6 +331,10 @@ pub enum DnsFailureKind {
     /// The DNS settings are invalid, so nothing was looked up. Retrying will not help until
     /// they are changed.
     Misconfigured,
+    /// The lookup waits for the user's answer on the DNS fallback
+    /// ([`EngineEvent::DnsFallbackAsked`](crate::events::EngineEvent::DnsFallbackAsked)). On an
+    /// allow the engine starts a navigation again by itself.
+    WaitsForUser,
     /// Anything else, such as a DNS server that cannot be reached.
     Other,
 }
@@ -346,6 +350,7 @@ impl DnsFailureKind {
             K::Timeout => Self::Timeout,
             K::Refused => Self::Refused,
             K::Misconfigured => Self::Misconfigured,
+            K::WaitsForUser => Self::WaitsForUser,
             _ => Self::Other,
         }
     }
@@ -361,6 +366,7 @@ impl DnsFailureKind {
             Self::Timeout => K::Timeout,
             Self::Refused => K::Refused,
             Self::Misconfigured => K::Misconfigured,
+            Self::WaitsForUser => K::WaitsForUser,
             Self::Other => K::Other,
         }
     }
@@ -375,6 +381,7 @@ impl Display for DnsFailureKind {
             Self::Timeout => "lookup timed out",
             Self::Refused => "refused by policy",
             Self::Misconfigured => "DNS settings invalid",
+            Self::WaitsForUser => "waits for the user's answer",
             Self::Other => "lookup failed",
         })
     }

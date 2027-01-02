@@ -2419,6 +2419,7 @@ fn untrusted() -> i32 {
 /// replaces the process's resolver, which takes the question back, so the next name is asked
 /// about at once. Once the embedder allows the system's resolver the tab's navigation starts
 /// again, and then fails on that resolver (no resolver knows `b.invalid`) instead of waiting.
+/// So for http, a redirect to that name, and each of the engine's own protocols.
 fn engine_dns_ask() -> i32 {
     use gosub_config::settings::Setting;
     use gosub_engine::events::{DnsFallbackAnswer, EngineEvent, NavigationEvent};
@@ -2448,6 +2449,17 @@ fn engine_dns_ask() -> i32 {
         .await?;
         net_process_is(&engine, true).await?;
         engine.set_dns_fallback_prompt(true).await;
+        let redirects = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("could not listen: {e}"))?;
+        let first_hop = redirects.local_addr().map_err(|e| format!("no address: {e}"))?;
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for mut stream in redirects.incoming().flatten() {
+                let _ = stream.read(&mut [0; 4096]);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: http://b.invalid/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
         let mut zone = engine
             .zone_builder()
             .create()
@@ -2495,65 +2507,77 @@ fn engine_dns_ask() -> i32 {
                     "first navigation (waited, asked): {first:?}, want (true, true)"
                 ));
             }
-            engine
-                .settings()
-                .set("dns.remote.timeout", Setting::UInt(3))
-                .map_err(|e| format!("could not set dns.remote.timeout: {e}"))?;
-            // The change reaches the network process through the I/O thread. No lookup runs on
-            // the resolver it replaces, which takes the question back.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while let Some(question) = engine.dns_fallback_question() {
-                if std::time::Instant::now() > deadline {
+            let mut urls = vec!["http://b.invalid/".to_string(), format!("http://{first_hop}/")];
+            for (scheme, on) in [
+                ("gopher", cfg!(feature = "gopher")),
+                ("finger", cfg!(feature = "finger")),
+                ("gemini", cfg!(feature = "gemini")),
+            ] {
+                if on {
+                    urls.push(format!("{scheme}://b.invalid/"));
+                }
+            }
+            for (timeout, url) in (3..).zip(&urls) {
+                engine
+                    .settings()
+                    .set("dns.remote.timeout", Setting::UInt(timeout))
+                    .map_err(|e| format!("could not set dns.remote.timeout: {e}"))?;
+                // The change reaches the network process through the I/O thread. No lookup runs on
+                // the resolver it replaces, which takes the question back.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while let Some(question) = engine.dns_fallback_question() {
+                    if std::time::Instant::now() > deadline {
+                        return Err(format!(
+                            "the question about {} is still out after the settings change",
+                            question.host
+                        ));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                let mut second = (false, false);
+                for _ in 0..20 {
+                    tab.navigate(url.as_str())
+                        .await
+                        .map_err(|e| format!("navigate: {e:?}"))?;
+                    let (waited, asked, _) = ended("b.invalid").await?;
+                    second = (waited, asked);
+                    if second.1 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                if second != (true, true) {
                     return Err(format!(
-                        "the question about {} is still out after the settings change",
-                        question.host
+                        "{url} after the settings change (waited, asked about b.invalid): {second:?}, want (true, true)"
                     ));
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-            let mut second = (false, false);
-            for _ in 0..20 {
-                tab.navigate("http://b.invalid/")
-                    .await
-                    .map_err(|e| format!("navigate: {e:?}"))?;
-                let (waited, asked, _) = ended("b.invalid").await?;
-                second = (waited, asked);
-                if second.1 {
-                    break;
+                let question = engine
+                    .dns_fallback_question()
+                    .ok_or("no question out after b.invalid was asked about")?;
+                if question.host != "b.invalid" {
+                    return Err(format!("the question out is about {}, want b.invalid", question.host));
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-            if second != (true, true) {
-                return Err(format!(
-                    "after the settings change (waited, asked about b.invalid): {second:?}, want (true, true)"
-                ));
-            }
-            let question = engine
-                .dns_fallback_question()
-                .ok_or("no question out after b.invalid was asked about")?;
-            if question.host != "b.invalid" {
-                return Err(format!("the question out is about {}, want b.invalid", question.host));
-            }
-            engine.answer_dns_fallback(question.token, DnsFallbackAnswer::UntilRecovered);
-            // No navigation of our own: the engine starts the tab's again.
-            let (waited, asked, error) = ended("b.invalid").await?;
-            if (waited, asked) != (false, false) {
-                return Err(format!(
-                    "after the allow (waited, asked): {:?}, want (false, false)",
-                    (waited, asked)
-                ));
-            }
-            // The system's resolver answered the lookup started again; a no that reached the
-            // network process instead would fail it on the DoH server. The error is the one the
-            // system's resolver gives here, in the platform's words.
-            let system = match gosub_dns::lookup(&gosub_dns::System, "b.invalid", gosub_dns::Purpose::Page).await {
-                Ok(answer) => return Err(format!("the system's resolver knows b.invalid: {answer:?}")),
-                Err(e) => e.to_string(),
-            };
-            if !error.contains(&system) {
-                return Err(format!(
-                    "after the allow, the system resolver did not answer: {error}, want {system}"
-                ));
+                engine.answer_dns_fallback(question.token, DnsFallbackAnswer::UntilRecovered);
+                // No navigation of our own: the engine starts the tab's again.
+                let (waited, asked, error) = ended("b.invalid").await?;
+                if (waited, asked) != (false, false) {
+                    return Err(format!(
+                        "{url} after the allow (waited, asked): {:?}, want (false, false)",
+                        (waited, asked)
+                    ));
+                }
+                // The system's resolver answered the lookup started again; a no that reached the
+                // network process instead would fail it on the DoH server. The error is the one the
+                // system's resolver gives here, in the platform's words.
+                let system = match gosub_dns::lookup(&gosub_dns::System, "b.invalid", gosub_dns::Purpose::Page).await {
+                    Ok(answer) => return Err(format!("the system's resolver knows b.invalid: {answer:?}")),
+                    Err(e) => e.to_string(),
+                };
+                if !error.contains(&system) {
+                    return Err(format!(
+                        "{url} after the allow, the system resolver did not answer: {error}, want {system}"
+                    ));
+                }
             }
             Ok(())
         }

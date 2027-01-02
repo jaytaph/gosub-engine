@@ -921,14 +921,8 @@ mod resolver_tests {
         }
     }
 
-    fn refused_by_policy(result: &Result<(), NetError>) -> bool {
-        matches!(
-            result,
-            Err(NetError::Blocked {
-                reason: BlockReason::UrlPolicy,
-                ..
-            })
-        )
+    fn refused_by(reason: BlockReason, result: &Result<(), NetError>) -> bool {
+        matches!(result, Err(NetError::Blocked { reason: by, .. }) if *by == reason)
     }
 
     #[tokio::test]
@@ -938,7 +932,7 @@ mod resolver_tests {
             let (_closed, port) = closed_port().unwrap();
             let url = format!("{scheme}://A.Test.:{port}/");
             let result = fetch(&url, AddressSpace::Loopback, fake.clone()).await;
-            assert!(!refused_by_policy(&result), "{url}: {result:?}");
+            assert!(!matches!(result, Err(NetError::Blocked { .. })), "{url}: {result:?}");
             assert_eq!(fake.asked(), ["a.test"], "{url}");
         }
     }
@@ -954,7 +948,10 @@ mod resolver_tests {
                     let (_closed, port) = closed_port().unwrap();
                     let url = format!("{scheme}://a.test:{port}/");
                     let result = fetch(&url, reach, fake.clone()).await;
-                    assert!(refused_by_policy(&result), "{url} {source:?} {reach:?}: {result:?}");
+                    assert!(
+                        refused_by(BlockReason::DnsPolicy, &result),
+                        "{url} {source:?} {reach:?}: {result:?}"
+                    );
                     assert_eq!(fake.asked(), ["a.test"], "{url}");
                 }
             }
@@ -970,7 +967,7 @@ mod resolver_tests {
                 let fake = FakeDns::loopback(Source::System);
                 let url = format!("{scheme}://{host}/");
                 let result = fetch(&url, AddressSpace::Public, fake.clone()).await;
-                assert!(refused_by_policy(&result), "{url}: {result:?}");
+                assert!(refused_by(BlockReason::UrlPolicy, &result), "{url}: {result:?}");
                 assert!(fake.asked().is_empty(), "{url}: {:?}", fake.asked());
             }
         }
@@ -985,7 +982,7 @@ mod resolver_tests {
                 let fake = FakeDns::loopback(Source::System);
                 let url = format!("{scheme}://{host}/");
                 let result = fetch(&url, AddressSpace::Public, fake.clone()).await;
-                assert!(refused_by_policy(&result), "{url}: {result:?}");
+                assert!(refused_by(BlockReason::UrlPolicy, &result), "{url}: {result:?}");
                 assert!(fake.asked().is_empty(), "{url}: {:?}", fake.asked());
             }
         }
@@ -1025,9 +1022,10 @@ mod resolver_tests {
                     let fake = FakeDns::loopback(Source::System);
                     let url = format!("{scheme}://{host}/");
                     let result = fetch(&url, reach, fake.clone()).await;
-                    let Err(NetError::Io(e)) = &result else {
+                    let Err(NetError::Transport(e)) = &result else {
                         panic!("{url} {reach:?}: {result:?}");
                     };
+                    assert!(e.dns.is_some(), "{url} {reach:?}: {e:?}");
                     assert!(e.to_string().contains("not a valid host name"), "{url} {reach:?}: {e}");
                     assert!(fake.asked().is_empty(), "{url}: {:?}", fake.asked());
                 }

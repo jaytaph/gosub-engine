@@ -1328,7 +1328,13 @@ mod tests {
         assert!(prompt.ask(question, Box::new(Waits), &context.event_tx).is_ok());
         prompt.note_pending("a.test", "dns.test", DnsFallbackReason::Unreachable);
         let mut zone = engine.zone_builder().services(services()).create().expect("zone");
-        let error = format!("host a.test did not resolve: {}", gosub_dns::FALLBACK_PENDING);
+        let error = crate::net::ssrf::unresolved(
+            gosub_sonar::net::transport::FailedName::Host("a.test".into()),
+            &gosub_dns::ResolveError::FallbackPending {
+                server: "dns.test".into(),
+                reason: DnsFallbackReason::Unreachable,
+            },
+        );
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let mut tabs = Vec::new();
         for _ in 0..2 {

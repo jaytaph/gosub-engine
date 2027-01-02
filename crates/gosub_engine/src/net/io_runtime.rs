@@ -580,6 +580,23 @@ fn start_net_process(
     }
 }
 
+/// The certificates first visits showed on the way to `outcome`, as pins.
+#[cfg(feature = "process-isolation")]
+fn reported_pins(
+    outcome: &crate::net::process::protocol::FetchOutcome,
+) -> Vec<crate::net::protocols::known_hosts::ServerPin> {
+    use crate::net::protocols::known_hosts::{CertPin, ServerPin};
+    let seen = outcome.certificates().iter();
+    seen.filter_map(|seen| {
+        Some(ServerPin {
+            host: seen.host.clone(),
+            port: seen.port,
+            pin: CertPin::parse(&seen.pin)?,
+        })
+    })
+    .collect()
+}
+
 /// Hand a request to the network process and answer the caller when it replies.
 /// The wait runs as a task, not a thread, and follows `cancel`: an abandoned
 /// navigation frees its slot and tells the child to drop the request.
@@ -710,19 +727,7 @@ fn dispatch_to_net_process(
         }
         if let Some(pins) = &pins {
             // Checked for form where the reply was received (`plausible_reply`).
-            let seen: Vec<_> = reply
-                .outcome
-                .certificates()
-                .iter()
-                .filter_map(|seen| {
-                    Some(crate::net::protocols::known_hosts::ServerPin {
-                        host: seen.host.clone(),
-                        port: seen.port,
-                        pin: crate::net::protocols::known_hosts::CertPin::parse(&seen.pin)?,
-                    })
-                })
-                .collect();
-            pins.record(&seen);
+            pins.record(&reported_pins(&reply.outcome));
         }
         let _ = reply_tx.send(match reply.outcome {
             FetchOutcome::Error(e) => FetchResult::Error(net_error(e)),
@@ -2120,11 +2125,18 @@ mod tests {
 
     /// A GET of `url` through the I/O thread, as a navigation of `zone`: the body, or the error.
     async fn get(io: &IoHandle, zone: ZoneId, url: &str) -> Result<String, String> {
+        match fetched(io, zone, url).await? {
+            FetchResult::Buffered { body, .. } => Ok(String::from_utf8_lossy(&body).into_owned()),
+            other => Err(format!("{other:?}")),
+        }
+    }
+
+    /// What a GET of `url` in `zone` ends with.
+    async fn fetched(io: &IoHandle, zone: ZoneId, url: &str) -> Result<FetchResult, String> {
         let req = FetchRequest::builder(http::Method::GET, url::Url::parse(url).unwrap()).build();
         let (_handle, reply) = submit_to_io(zone, None, req, io.subscribe(), None).await.unwrap();
         match timeout(Duration::from_secs(10), reply).await {
-            Ok(Ok(FetchResult::Buffered { body, .. })) => Ok(String::from_utf8_lossy(&body).into_owned()),
-            Ok(Ok(other)) => Err(format!("{other:?}")),
+            Ok(Ok(result)) => Ok(result),
             Ok(Err(_)) => Err("no reply".into()),
             Err(_) => Err("timed out".into()),
         }
@@ -2585,10 +2597,37 @@ mod tests {
         asked
     }
 
+    /// A server that answered stays pinned when its redirect leads to a name that does not
+    /// resolve.
+    #[cfg(feature = "process-isolation")]
+    #[test]
+    fn the_certificates_before_a_failed_lookup_are_pinned() {
+        use crate::net::process::protocol::{FetchOutcome, SeenCertificate};
+        use crate::net::protocols::known_hosts::{CertPin, InMemoryKnownHosts};
+
+        let store = InMemoryKnownHosts::handle();
+        let pins = RequestPins::for_url(&store, &url::Url::parse("gemini://first.test/").unwrap(), 1965).unwrap();
+        let pin = CertPin::of(b"cert");
+        let outcome = FetchOutcome::NotResolved {
+            kind: crate::net::DnsFailureKind::NotFound,
+            message: "no such host".into(),
+            name: Some("gone.test".into()),
+            proxy: false,
+            waits_for: None,
+            certificates: vec![SeenCertificate {
+                host: "first.test".into(),
+                port: 1965,
+                pin: pin.to_string(),
+            }],
+        };
+        pins.record(&reported_pins(&outcome));
+        assert_eq!(store.pin("first.test", 1965), Ok(Some(pin)));
+    }
+
     /// `ask`, the DoH server down, the embedder answering: a request over http and one over
-    /// gemini fail at once with the pending error and nothing goes to the system resolver;
-    /// the embedder is asked once; the names are noted. After the allow the system resolver
-    /// answers both.
+    /// each of the engine's own protocols fail at once with the pending error and nothing goes
+    /// to the system resolver; the embedder is asked once; the names are noted. After the allow
+    /// the system resolver answers them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ask_fails_until_the_answer_and_an_allow_lets_the_system_resolver_answer() {
         let Some((port, _)) = first_and_second() else {
@@ -2606,15 +2645,22 @@ mod tests {
         let zone = ZoneId::new();
         let http = format!("http://page.test:{port}/");
         let (_closed, closed) = closed_port().unwrap();
-        let schemes: Vec<String> = if cfg!(feature = "gemini") {
-            vec![http.clone(), format!("gemini://Gem.Test:{closed}/")]
-        } else {
-            vec![http.clone()]
-        };
+        let mut schemes = vec![http.clone()];
+        for (scheme, on) in [
+            ("gopher", cfg!(feature = "gopher")),
+            ("finger", cfg!(feature = "finger")),
+            ("gemini", cfg!(feature = "gemini")),
+        ] {
+            if on {
+                schemes.push(format!("{scheme}://{scheme}.Test:{closed}/"));
+            }
+        }
         let mut errors = Vec::new();
         for url in &schemes {
-            let failed = get(&io, zone, url).await.unwrap_err();
-            assert!(failed.contains("waits for your answer"), "{url}: {failed}");
+            let FetchResult::Error(failed) = fetched(&io, zone, url).await.unwrap() else {
+                panic!("{url} did not fail");
+            };
+            assert!(failed.to_string().contains("waits for your answer"), "{url}: {failed}");
             errors.push(failed);
         }
         assert_eq!(
@@ -2646,9 +2692,9 @@ mod tests {
                 "{url} was not started again"
             );
         }
-        if cfg!(feature = "gemini") {
+        for url in &schemes[1..] {
             // Resolved now: it fails on the closed port, not on the lookup.
-            let failed = get(&io, zone, &schemes[1]).await.unwrap_err();
+            let failed = get(&io, zone, url).await.unwrap_err();
             assert!(!failed.contains("did not resolve"), "{failed}");
         }
         assert!(

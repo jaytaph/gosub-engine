@@ -139,11 +139,6 @@ pub enum ResolveError {
     FallbackPending { server: String, reason: FallbackReason },
 }
 
-/// The text of [`ResolveError::FallbackPending`], whatever the question.
-pub const FALLBACK_PENDING: &str = "\
-    the DNS server cannot be used, and the lookup waits for your answer on whether the \
-    system's resolver may answer instead, unencrypted";
-
 impl std::fmt::Display for ResolveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -154,7 +149,10 @@ impl std::fmt::Display for ResolveError {
             ResolveError::Timeout => f.write_str("the lookup timed out"),
             ResolveError::Misconfigured(reason) => write!(f, "the DNS settings are invalid: {reason}"),
             ResolveError::Upstream(reason) => write!(f, "the lookup failed: {reason}"),
-            ResolveError::FallbackPending { .. } => f.write_str(FALLBACK_PENDING),
+            ResolveError::FallbackPending { .. } => f.write_str(
+                "the DNS server cannot be used, and the lookup waits for your answer on whether the \
+                 system's resolver may answer instead, unencrypted",
+            ),
         }
     }
 }

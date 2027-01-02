@@ -1390,10 +1390,12 @@ impl<C: RenderConfiguration> TabWorker<C> {
 
                 // Started again once the user allows the DNS fallback, if its lookup waited for
                 // that.
-                if let Some(nav) = self.active_nav.as_ref().filter(|a| a.may_start_again(nav_id)) {
+                if let (Some(nav), NavigationError::Net(failed)) =
+                    (self.active_nav.as_ref().filter(|a| a.may_start_again(nav_id)), &error)
+                {
                     let waits = self.zone_context.engine_context.dns_fallback.note_failed(
                         self.tab_id,
-                        &error.to_string(),
+                        failed,
                         crate::net::dns_fallback::FailedTab {
                             nav_id,
                             tx: self.dns_wait.self_tx.clone(),

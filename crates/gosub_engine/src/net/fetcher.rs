@@ -1452,6 +1452,17 @@ mod policy_tests {
         proxy: gosub_sonar::ProxyConfig,
         url: &str,
     ) -> (Vec<gosub_sonar::net::events::NetEvent>, crate::LoadError) {
+        let (lookups, error) = failed(reach, dns, proxy, url).await;
+        (lookups, crate::LoadError::from(&error))
+    }
+
+    /// [`reported`] with the error as it is.
+    async fn failed(
+        reach: AddressSpace,
+        dns: &Arc<dyn gosub_dns::Resolver>,
+        proxy: gosub_sonar::ProxyConfig,
+        url: &str,
+    ) -> (Vec<gosub_sonar::net::events::NetEvent>, gosub_sonar::NetError) {
         use gosub_sonar::net::events::NetEvent;
         let events = Arc::new(Events::default());
         let cfg = FetcherConfig {
@@ -1473,7 +1484,74 @@ mod policy_tests {
             .into_iter()
             .filter(|ev| matches!(ev, NetEvent::DnsResolved { .. } | NetEvent::DnsFailed { .. }))
             .collect();
-        (lookups, crate::LoadError::from(&error))
+        (lookups, error)
+    }
+
+    /// A navigation whose lookup waits for the DNS fallback answer is started again on an allow:
+    /// for the page's host, a redirect's, and a proxy given by name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fetch_that_waits_for_the_answer_is_started_again() {
+        use crate::engine::types::{NavigationId, TabMessage};
+        use crate::net::dns_fallback::{DnsFallbackAnswer, DnsFallbackPrompt, FailedTab, Reply};
+        use gosub_sonar::{ProxyConfig, ProxyRule};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct Taken;
+        impl Reply for Taken {
+            fn wanted(&self) -> bool {
+                true
+            }
+            fn answer(self: Box<Self>, _: DnsFallbackAnswer) {}
+        }
+
+        let redirects = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let first = format!("http://{}/", redirects.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = redirects.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 4096]).await;
+            let head = "HTTP/1.1 302 Found\r\nLocation: http://next.test/\r\nContent-Length: 0\r\n\r\n";
+            let _ = stream.write_all(head.as_bytes()).await;
+        });
+        let reason = gosub_dns::FallbackReason::Unreachable;
+        let dns: Arc<dyn gosub_dns::Resolver> = FakeDns::failing(gosub_dns::ResolveError::FallbackPending {
+            server: "dns.test".into(),
+            reason,
+        });
+        let proxy = || ProxyConfig::Rules(vec![ProxyRule::all("http://Proxy.Test:9")]);
+        for (proxy, url, name) in [
+            (ProxyConfig::Disabled, "http://Page.Test/", "page.test"),
+            (ProxyConfig::Disabled, first.as_str(), "next.test"),
+            (proxy(), "http://page.test/", "proxy.test"),
+        ] {
+            let (_, error) = failed(AddressSpace::Loopback, &dns, proxy, url).await;
+            let prompt = DnsFallbackPrompt::default();
+            prompt.set_enabled(true);
+            let (events, _rx) = tokio::sync::broadcast::channel(4);
+            let question = gosub_dns::FallbackQuestion {
+                server: "dns.test".into(),
+                host: name.into(),
+                reason,
+                proxy: false,
+            };
+            assert!(prompt.ask(question, Box::new(Taken), &events).is_ok());
+            prompt.note_pending(name, "dns.test", reason);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let tab = FailedTab {
+                nav_id: NavigationId::new(),
+                tx: tx.downgrade(),
+            };
+            assert!(
+                prompt.note_failed(crate::tab::TabId::new(), &error, tab),
+                "{name}: {error:?}"
+            );
+            let token = prompt.question(&events).unwrap().token;
+            prompt.answer(token, DnsFallbackAnswer::ThisName, &events);
+            let told = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
+            assert!(
+                matches!(told, Ok(Some(TabMessage::RetryAfterDnsFallback(_)))),
+                "{name}: {told:?}"
+            );
+        }
     }
 
     /// A fetch says where its address came from: asked, cached or overridden. Nothing listens on
@@ -1546,6 +1624,14 @@ mod policy_tests {
             (failing(E::Blocked), DnsFailureKind::Blocked, "is blocked"),
             (failing(E::Timeout), DnsFailureKind::Timeout, "timed out"),
             (failing(E::Upstream("gone".into())), DnsFailureKind::Other, "gone"),
+            (
+                failing(E::FallbackPending {
+                    server: "dns.test".into(),
+                    reason: gosub_dns::FallbackReason::Unreachable,
+                }),
+                DnsFailureKind::WaitsForUser,
+                "waits for your answer",
+            ),
         ] {
             let (lookups, error) = reported(
                 AddressSpace::Public,
@@ -1573,6 +1659,7 @@ mod policy_tests {
             assert!(message.contains(text), "{kind:?}: {message}");
             assert!(!shown.starts_with("could not connect"), "{shown}");
             assert!(!shown.contains("lookup failed, lookup failed"), "{shown}");
+            assert!(!shown.contains("waits for the user's answer"), "{shown}");
             assert_eq!(
                 shown.starts_with("the DNS settings cannot be used"),
                 kind == DnsFailureKind::Misconfigured,

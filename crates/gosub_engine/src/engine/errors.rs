@@ -92,9 +92,8 @@ pub enum NavigationError {
 /// Match on the variant to decide what to show and whether retrying could help;
 /// [`Display`](std::fmt::Display) gives the message to show. Derived from the network
 /// stack's own typed error rather than by reading its message, so it says only what is
-/// known: a gopher, finger or gemini host that did not resolve arrives as
-/// [`Transfer`](Self::Transfer), or as [`Timeout`](Self::Timeout) when the lookup timed out.
-/// A navigation to one with the network process on gets [`Other`](Self::Other) for both.
+/// known: with the network process on, most failures of a navigation arrive as
+/// [`Other`](Self::Other).
 ///
 /// `#[non_exhaustive]`: whatever the network stack learns to tell apart next lands as a
 /// new variant without a breaking change.
@@ -209,7 +208,7 @@ impl std::fmt::Display for LoadError {
                 message,
             } => write!(f, "the DNS settings cannot be used: {message}"),
             LoadError::Dns {
-                kind: DnsFailureKind::Other,
+                kind: DnsFailureKind::Other | DnsFailureKind::WaitsForUser,
                 message,
             } => write!(f, "DNS lookup failed: {message}"),
             LoadError::Dns { kind, message } => write!(f, "DNS lookup failed, {kind}: {message}"),
