@@ -3374,7 +3374,7 @@ impl TaffyLayouter {
         // hangs at the end of the line, and `break-spaces` breaks only after a space (css-text-3
         // §5.1). Only a tab or an item of nothing but spaces is held: text after the spaces has
         // to stay free to wrap.
-        let tabs: Vec<LayoutElementId> = items
+        let tabs: HashSet<LayoutElementId> = items
             .iter()
             .filter(|(id, _)| self.tab_stops.contains_key(id))
             .map(|(id, _)| *id)
