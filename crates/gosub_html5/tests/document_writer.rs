@@ -180,6 +180,23 @@ fn xml_mode_escapes_raw_text_without_turning_literal_entities_into_characters() 
     );
 }
 
+/// Only XML output changes what XML does not allow; HTML output keeps the DOM's text.
+#[test]
+fn xml_mode_replaces_characters_xml_does_not_allow() {
+    let (mut doc, element, _) = element_with_text("g", Some(SVG_NAMESPACE), "a\u{c}b\u{1}\u{ffff}");
+    let comment = doc.create_comment(" -- \u{c}-", Location::default());
+    doc.attach(comment, element, None).unwrap();
+    doc.set_attribute(element, "id", "x\u{c}\u{1}");
+    assert_eq!(
+        doc.write_xml_from_node(element),
+        "<g id=\"x \u{fffd}\" xmlns=\"http://www.w3.org/2000/svg\">a b\u{fffd}\u{fffd}<!-- - -  - --></g>"
+    );
+    assert_eq!(
+        doc.write_from_node(element),
+        "<g id=\"x\u{c}\u{1}\">a\u{c}b\u{1}\u{ffff}<!-- -- \u{c}---></g>"
+    );
+}
+
 /// The attributes given for an element replace its own of the same name, and only its own.
 #[test]
 fn svg_mode_sets_attributes_per_element() {
