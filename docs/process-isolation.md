@@ -393,7 +393,9 @@ Stylesheets and fonts are
 blocking (layout cannot proceed without them). Images ask **deferred**: the
 broker answers immediately — bytes if cached, `Pending` otherwise — fetches in
 the background, and re-renders the tab when the bytes land, so a render never
-waits on an image download.
+waits on an image download. What is cached was loaded as the document the tab
+shows, so only that document's passes are answered from it: one a renderer keeps
+open after the tab has moved on gets `Pending`, and nothing is fetched for it.
 
 **Memory is bounded at three levels**: decodes are refused above hard limits
 and huge images are kept downscaled (with their true intrinsic size preserved
