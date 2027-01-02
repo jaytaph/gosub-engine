@@ -136,6 +136,10 @@ impl ParserError {
     }
 }
 
+/// Most errors kept for one parse; later ones are dropped and parsing goes on. A page can hold
+/// two errors per byte (NUL characters in text).
+pub const MAX_ERRORS: usize = 10_000;
+
 #[derive(Clone)]
 pub struct ErrorLogger {
     /// List of errors that occurred during parsing
@@ -167,8 +171,13 @@ impl ErrorLogger {
         self.errors.clone()
     }
 
-    /// Adds a new error to the error logger
+    /// Adds a new error to the error logger, until there are [`MAX_ERRORS`]
     pub fn add_error(&mut self, location: Location, message: &str) {
+        // Before the lookup in `seen`, which adds an entry for a new location.
+        if self.errors.len() >= MAX_ERRORS {
+            return;
+        }
+
         // Check if the error already exists, if so, don't add it again
         let indices = self.seen.entry(location).or_default();
         if indices.iter().any(|&i| self.errors[i].message == message) {
@@ -283,5 +292,25 @@ mod tests {
                 (1, "c".to_string())
             ]
         );
+    }
+
+    /// A full logger keeps its first errors, and a later one grows neither the list nor the
+    /// duplicate index.
+    #[test]
+    fn test_error_logger_is_bounded() {
+        let mut logger = ErrorLogger::new();
+
+        for column in 0..MAX_ERRORS + 10 {
+            logger.add_error(Location::new(1, column, column), "test");
+        }
+
+        let errors = logger.get_errors();
+        assert_eq!(errors.len(), MAX_ERRORS);
+        assert_eq!(errors[0].location, Location::new(1, 0, 0));
+        assert_eq!(
+            errors[MAX_ERRORS - 1].location,
+            Location::new(1, MAX_ERRORS - 1, MAX_ERRORS - 1)
+        );
+        assert_eq!(logger.seen.len(), MAX_ERRORS);
     }
 }

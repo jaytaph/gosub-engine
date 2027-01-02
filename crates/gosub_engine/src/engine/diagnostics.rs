@@ -22,7 +22,8 @@ pub const MAX_CSS_DROPPED: usize = 500;
 pub struct PageDiagnostics {
     /// The HTML parser's errors, in the order it met them, up to [`MAX_HTML_ERRORS`].
     pub html_errors: Vec<HtmlParseError>,
-    /// How many HTML parse errors there were in all.
+    /// How many HTML parse errors there were in all, up to the parser's own
+    /// [`MAX_ERRORS`](gosub_html5::parser::errors::MAX_ERRORS).
     pub html_error_count: usize,
     /// What the page's own stylesheets said that the engine did not apply, up to
     /// [`MAX_CSS_DROPPED`]. A value is checked when an element first uses its rule, so one in a
