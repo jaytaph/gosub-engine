@@ -2074,6 +2074,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         crate::fork_server::client::TabResources {
             loader: self.loader_for_document(),
             media: Arc::clone(&self.remote_media),
+            document: self.remote_media.document(),
             prefs: crate::fork_server::protocol::MediaPrefs::of(&self.media_environment()),
             raster_scale: self.raster_scale(),
         }
@@ -4816,6 +4817,118 @@ mod tests {
             ctx.set_document_source(Url::parse("https://b.test/").unwrap(), "<p>b".into());
             ctx.loader_for_document();
             assert_eq!(*loader.0.lock(), vec![Some(a), None]);
+        }
+
+        /// Answers every load with the navigation of the document it is bound to.
+        #[derive(Debug, Default)]
+        struct NamingLoader(Option<crate::engine::types::NavigationId>);
+
+        impl crate::net::resource_loader::ResourceLoader for NamingLoader {
+            fn load(
+                &self,
+                _: &Url,
+                _: crate::net::types::ResourceKind,
+            ) -> Result<crate::net::resource_loader::LoadedResource, crate::net::resource_loader::LoadError>
+            {
+                Ok(crate::net::resource_loader::LoadedResource {
+                    status: 200,
+                    content_type: None,
+                    body: format!("{:?}", self.0).into(),
+                    final_url: None,
+                    opaque: false,
+                })
+            }
+
+            fn for_document(
+                &self,
+                _: Option<&Url>,
+                _: gosub_sonar::ReferrerPolicy,
+                navigation: Option<crate::engine::types::NavigationId>,
+            ) -> Option<Arc<dyn crate::net::resource_loader::ResourceLoader>> {
+                Some(Arc::new(NamingLoader(navigation)))
+            }
+        }
+
+        type Navigated = Option<crate::engine::types::NavigationId>;
+
+        fn navigate(ctx: &mut BrowsingContext<DefaultRenderConfig>, url: &str) -> Navigated {
+            let nav = crate::engine::types::NavigationId::new();
+            ctx.set_document_source(Url::parse(url).unwrap(), "<p>page".into());
+            ctx.set_document_navigation(nav);
+            Some(nav)
+        }
+
+        /// What `pass` is answered for an image, `None` for not yet.
+        fn ask(pass: &crate::fork_server::client::TabResources, imageset: bool) -> Option<String> {
+            use crate::fork_server::client::RenderResources;
+
+            let url = Url::parse("https://b.test/me.png").unwrap();
+            match pass.load_deferred(&url, crate::net::types::ResourceKind::Image { imageset }) {
+                Ok(image) => Some(String::from_utf8(image.body.to_vec()).unwrap()),
+                Err(crate::net::resource_loader::LoadError::Pending) => None,
+                Err(e) => panic!("{e}"),
+            }
+        }
+
+        /// Asks until the image is there.
+        fn wait_for(pass: &crate::fork_server::client::TabResources, imageset: bool) -> String {
+            let started = std::time::Instant::now();
+            loop {
+                if let Some(image) = ask(pass, imageset) {
+                    return image;
+                }
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(10),
+                    "the image never came"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+
+        /// The pages a tab goes to from `https://a.test/`: another site, a local file, and
+        /// the same page again.
+        const NEXT_PAGES: [&str; 3] = ["https://b.test/", "file:///home/me/scan.html", "https://a.test/"];
+
+        /// A pass a renderer keeps open over a navigation is not answered with the images the
+        /// next page loaded, which it loaded with cookies and a reach of its own.
+        #[test]
+        fn a_pass_left_open_does_not_read_the_next_pages_images() {
+            for next in NEXT_PAGES {
+                for imageset in [false, true] {
+                    let mut ctx: BrowsingContext<DefaultRenderConfig> = BrowsingContext::with_loader(
+                        settings_store::default_config(),
+                        Arc::new(NamingLoader::default()),
+                    );
+                    let left = navigate(&mut ctx, "https://a.test/");
+                    let held = ctx.tab_resources();
+                    assert_eq!(
+                        wait_for(&held, imageset),
+                        format!("{left:?}"),
+                        "its own, while it is shown"
+                    );
+
+                    let shown = navigate(&mut ctx, next);
+                    let pass = ctx.tab_resources();
+                    assert_eq!(wait_for(&pass, imageset), format!("{shown:?}"), "{next}");
+                    assert_eq!(ask(&held, imageset), None, "{next}, imageset {imageset}");
+                }
+            }
+        }
+
+        /// Nor does what such a pass asks for first become the next page's image.
+        #[test]
+        fn a_pass_left_open_does_not_load_the_next_pages_images() {
+            for next in NEXT_PAGES {
+                let mut ctx: BrowsingContext<DefaultRenderConfig> =
+                    BrowsingContext::with_loader(settings_store::default_config(), Arc::new(NamingLoader::default()));
+                navigate(&mut ctx, "https://a.test/");
+                let held = ctx.tab_resources();
+
+                let shown = navigate(&mut ctx, next);
+                assert_eq!(ask(&held, false), None);
+                let pass = ctx.tab_resources();
+                assert_eq!(wait_for(&pass, false), format!("{shown:?}"), "{next}");
+            }
         }
     }
 

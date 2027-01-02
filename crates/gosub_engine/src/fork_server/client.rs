@@ -105,6 +105,9 @@ impl<T: crate::net::resource_loader::ResourceLoader + ?Sized> RenderResources fo
 pub struct TabResources {
     pub loader: std::sync::Arc<dyn crate::net::resource_loader::ResourceLoader>,
     pub media: std::sync::Arc<RemoteMediaCache>,
+    /// The document `loader` is bound to, as `media` counts them, taken with it on the
+    /// tab's thread: a renderer can keep a pass open after the tab has moved on.
+    pub document: u64,
     /// The tab's media environment, taken on the tab's thread when the
     /// resources were.
     pub prefs: MediaPrefs,
@@ -119,7 +122,7 @@ impl RenderResources for TabResources {
 
     fn load_deferred(&self, url: &url::Url, kind: ResourceKind) -> Result<LoadedResource, LoadError> {
         self.media
-            .lookup_or_fetch(url, kind, std::sync::Arc::clone(&self.loader))
+            .lookup_or_fetch(url, kind, std::sync::Arc::clone(&self.loader), self.document)
     }
 
     fn media_prefs(&self) -> MediaPrefs {
@@ -226,15 +229,29 @@ pub struct RemoteMediaCache {
 }
 
 impl RemoteMediaCache {
+    /// The document the cache holds images for now.
+    pub fn document(&self) -> u64 {
+        self.document.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// `document` is the one the asking pass was started for. Once it has gone the answer is
+    /// [`LoadError::Pending`] and nothing is fetched: what is here was loaded as another
+    /// document. Not a failure, which a resident renderer would keep as a broken image.
     pub fn lookup_or_fetch(
         self: &std::sync::Arc<Self>,
         url: &url::Url,
         kind: ResourceKind,
         loader: MediaLoader,
+        document: u64,
     ) -> Result<LoadedResource, LoadError> {
         let key = media_key(url, kind);
-        let document = self.document.load(std::sync::atomic::Ordering::Acquire);
-        if let Some(entry) = self.entries.lock().by_url.get(&key) {
+        // Held until the fetch is filed. `clear` takes it too, so a request falls wholly
+        // before a change of document or wholly after it.
+        let entries = self.entries.lock();
+        if self.document() != document {
+            return Err(LoadError::Pending);
+        }
+        if let Some(entry) = entries.by_url.get(&key) {
             return entry.clone().map_err(LoadError::Failed);
         }
         if !self.in_flight.lock().insert(key.clone()) {
@@ -278,7 +295,7 @@ impl RemoteMediaCache {
             // document that has gone lands in the next one's cache.
             {
                 let mut entries = self.entries.lock();
-                if self.document.load(std::sync::atomic::Ordering::Acquire) == document {
+                if self.document() == document {
                     entries.insert(key.clone(), fetched);
                 }
             }
@@ -2537,10 +2554,58 @@ mod tests {
         }
         let url = url::Url::parse("https://img.test/one-more").unwrap();
         let loader: MediaLoader = std::sync::Arc::new(crate::net::resource_loader::NoResourceLoader);
-        let answer = cache.lookup_or_fetch(&url, ResourceKind::Image { imageset: false }, loader);
+        let answer = cache.lookup_or_fetch(&url, ResourceKind::Image { imageset: false }, loader, 0);
         assert!(matches!(answer, Err(LoadError::Failed(_))), "{answer:?}");
         assert_eq!(cache.queue.lock().waiting.len(), MAX_MEDIA_QUEUE);
         assert!(!cache.in_flight.lock().contains(url.as_str()));
+    }
+
+    /// A pass of a document that has gone is told to wait, whatever the cache and its queue
+    /// hold, and nothing is fetched for it.
+    #[test]
+    fn a_pass_of_a_gone_document_starts_no_fetch() {
+        let cache = std::sync::Arc::new(RemoteMediaCache::default());
+        let url = url::Url::parse("https://img.test/a.png").unwrap();
+        let plain = ResourceKind::Image { imageset: false };
+        let gone = cache.document();
+        cache.clear();
+        for fetchers in [0, MAX_MEDIA_FETCHERS] {
+            cache.queue.lock().fetchers = fetchers;
+            let loader: MediaLoader = std::sync::Arc::new(crate::net::resource_loader::NoResourceLoader);
+            let answer = cache.lookup_or_fetch(&url, plain, loader, gone);
+            assert!(matches!(answer, Err(LoadError::Pending)), "{answer:?}");
+            assert!(cache.in_flight.lock().is_empty());
+            let queue = cache.queue.lock();
+            assert!(queue.waiting.is_empty());
+            assert_eq!(queue.fetchers, fetchers);
+        }
+    }
+
+    /// The document cannot change while a request is being filed: its marker and its job
+    /// would be left behind in the next one.
+    #[test]
+    fn a_change_of_document_waits_for_a_request_being_filed() {
+        let cache = std::sync::Arc::new(RemoteMediaCache::default());
+        let url = url::Url::parse("https://img.test/a.png").unwrap();
+        let queue = cache.queue.lock();
+        let asking = std::thread::spawn({
+            let (cache, url) = (std::sync::Arc::clone(&cache), url.clone());
+            move || {
+                let loader: MediaLoader = std::sync::Arc::new(crate::net::resource_loader::NoResourceLoader);
+                cache.lookup_or_fetch(&url, ResourceKind::Image { imageset: false }, loader, 0)
+            }
+        });
+        let started = std::time::Instant::now();
+        while !cache.in_flight.lock().contains(url.as_str()) {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "the request was never filed"
+            );
+            std::thread::yield_now();
+        }
+        assert!(cache.entries.is_locked(), "`clear` would not wait");
+        drop(queue);
+        assert!(matches!(asking.join().unwrap(), Err(LoadError::Pending)));
     }
 
     /// A fetch the last document started lands after the next one cleared the cache, and is
