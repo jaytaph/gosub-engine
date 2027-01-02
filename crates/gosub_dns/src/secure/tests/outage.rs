@@ -22,6 +22,70 @@ async fn doh_and_dot_answer() {
     }
 }
 
+/// The platform's verifier, which a user gets, with the server's CA next to the system's roots
+/// answers; with another CA, or none, it refuses the certificate. The other CA has the name of
+/// the right one: macOS finds no issuer then, and WebPki, which is the platform's verifier on
+/// Linux and what `trust_only` uses, a bad signature. Only where it has been run:
+/// the Windows verifier has not been tried with such a root.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn the_platform_verifier_checks_the_certificate() {
+    for doh in [true, false] {
+        let server = serve(doh, &["dns.test"], Behaviour::Answer).await;
+        let (stranger, _) = certificates(&["dns.test"], doh);
+        let with_roots = |extra_roots| {
+            let remote = Remote {
+                // trustd can take a while over its first certificate.
+                timeout: Duration::from_secs(5),
+                test_roots: Vec::new(),
+                extra_roots,
+                ..remote(server.port, &[], doh, LOOPBACK, Fallback::Off)
+            };
+            secure(&remote, doh, PROBE_EVERY).0
+        };
+        let wrong_root = if cfg!(target_os = "macos") {
+            "UnknownIssuer"
+        } else {
+            "BadSignature"
+        };
+        for (roots, why) in [(vec![stranger], wrong_root), (Vec::new(), "UnknownIssuer")] {
+            let failed = lookup(&with_roots(roots), "a.test", Purpose::Page).await;
+            let Err(ResolveError::Upstream(e)) = &failed else {
+                panic!("doh {doh}, {why}: {failed:?}");
+            };
+            assert!(
+                e.starts_with("the certificate of dns.test was rejected") && e.contains(why),
+                "doh {doh}, {why}: {e}"
+            );
+        }
+        assert!(server.asked().is_empty(), "{:?}", server.asked());
+        let answer = lookup(&with_roots(vec![server.ca.clone()]), "a.test", Purpose::Page)
+            .await
+            .unwrap();
+        assert_eq!(answer.source, if doh { Source::Doh } else { Source::Dot });
+        assert!(server.asked().iter().any(|name| name == "a.test"));
+    }
+}
+
+/// An extra root that is no certificate is named as what is wrong, not the system's trust store.
+/// Only where it has been run.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_bad_extra_root_is_not_blamed_on_the_trust_store() {
+    let remote = Remote {
+        test_roots: Vec::new(),
+        extra_roots: vec![vec![1, 2, 3]],
+        ..remote(443, &[], true, LOOPBACK, Fallback::Off)
+    };
+    let error = Secure::new(&remote, true, None, ProxyUse::default(), Fake::new(SYSTEM_IP)).err();
+    assert!(
+        error
+            .as_ref()
+            .is_some_and(|e| e.starts_with("a test root cannot be used")),
+        "{error:?}"
+    );
+}
+
 /// Every query is padded to a multiple of 128 bytes (RFC 8467 section 4.1), so its size
 /// tells the name's length only to the nearest block. The edge name is 128 bytes with an
 /// empty padding option, and one byte more needs the next block; the long one is over 128

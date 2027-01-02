@@ -1785,7 +1785,8 @@ fn engine_dns_cache() -> i32 {
 /// `doh` mode inside the sandboxed network process: the child asks a DoH server over HTTPS
 /// and checks its certificate there. The server runs in the test; its port and the CA that
 /// signed its certificate (hex DER) are the arguments. The certificate is for `dns.test`, and
-/// the server answers every A query with 127.0.0.1.
+/// the server answers every A query with 127.0.0.1. A last argument `platform` is for
+/// [`trust`].
 fn doh() -> i32 {
     use gosub_engine::net::process::client::NetProcess;
     use gosub_engine::net::process::protocol::FetchOutcome;
@@ -1793,7 +1794,7 @@ fn doh() -> i32 {
 
     let args: Vec<String> = std::env::args().collect();
     let (Some(dns_port), Some(ca)) = (args.get(2), args.get(3)) else {
-        eprintln!("usage: doh <DoH server port> <CA certificate as hex DER>");
+        eprintln!("usage: doh <DoH server port> <CA certificate as hex DER> [platform]");
         return 2;
     };
     let Some(dns_port) = dns_port.parse::<u16>().ok().filter(|&port| port != 0) else {
@@ -1819,7 +1820,10 @@ fn doh() -> i32 {
             return 1;
         }
     };
-    dns.trust_only(ca);
+    if let Err(e) = trust(&mut dns, ca, args.get(4)) {
+        eprintln!("{e}");
+        return 2;
+    }
     let settings = gosub_engine::net::FetcherSettings {
         dns,
         ..gosub_engine::net::FetcherSettings::default()
@@ -1855,10 +1859,21 @@ fn doh() -> i32 {
     }
 }
 
+/// Has `dns` check its server against `ca` alone, or with `platform` as the `verifier` through
+/// the platform's verifier, with `ca` next to the system's roots.
+fn trust(dns: &mut gosub_dns::DnsConfig, ca: Vec<u8>, verifier: Option<&String>) -> Result<(), String> {
+    match verifier.map(String::as_str) {
+        None => dns.trust_only(ca),
+        Some("platform") => dns.trust_also(ca),
+        Some(other) => return Err(format!("unknown verifier {other:?}; platform or none")),
+    }
+    Ok(())
+}
+
 /// The network process asks its DNS server through the proxy named in the environment. The
 /// arguments: the mode (`doh`, `dot`), the proxy (`socks`, `http`, or `named`, with `doh` only:
-/// a SOCKS proxy given by a name only the DNS server knows), and the server's port and CA as
-/// for `doh`. The server answers every A query with 127.0.0.1.
+/// a SOCKS proxy given by a name only the DNS server knows), and the server's port, CA and
+/// `platform` as for `doh`. The server answers every A query with 127.0.0.1.
 ///
 /// `page.test` is in `NO_PROXY`, so the process looks it up itself, through the proxy. With
 /// `named`, `proxy.test` is looked up directly, and `far.test` loads through the proxy.
@@ -1871,7 +1886,8 @@ fn dns_proxy() -> i32 {
     let (Some(mode), Some(kind), Some(dns_port), Some(ca)) = (args.get(2), args.get(3), args.get(4), args.get(5))
     else {
         eprintln!(
-            "usage: dns-proxy <doh|dot> <socks|http|named (doh only)> <DNS server port> <CA certificate as hex DER>"
+            "usage: dns-proxy <doh|dot> <socks|http|named (doh only)> <DNS server port> \
+             <CA certificate as hex DER> [platform]"
         );
         return 2;
     };
@@ -1936,7 +1952,10 @@ fn dns_proxy() -> i32 {
         eprintln!("the DNS settings have errors: {:?}", dns.errors());
         return 1;
     }
-    dns.trust_only(ca);
+    if let Err(e) = trust(&mut dns, ca, args.get(6)) {
+        eprintln!("{e}");
+        return 2;
+    }
     let settings = gosub_engine::net::FetcherSettings {
         dns,
         ..gosub_engine::net::FetcherSettings::default()

@@ -846,6 +846,49 @@ fn the_network_process_checks_an_https_certificate_with_the_platform_verifier() 
     expect_untrusted("https");
 }
 
+/// The platform's verifier inside the sandbox takes the certificate of a DoH and of a DoT
+/// server whose CA it is given next to the system's, and refuses it with another CA. DoT goes
+/// through the proxy, as its server is always at port 853. The other CA has the name of the
+/// right one: macOS finds no issuer then, where WebPki, which the tests without `platform` use,
+/// finds a bad signature. Linux's verifier is WebPki too, so there this would not tell the two
+/// apart.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_platform_verifier_in_the_network_process_takes_only_the_right_root() {
+    for (args, name) in [
+        (&["doh"][..], "doh.test"),
+        (&["dns-proxy", "dot", "socks"], "page.test"),
+    ] {
+        let (port, ca, asked) = if name == "doh.test" { doh_server() } else { dot_server() };
+        let (stranger, _) = gosub_dns::test_server::certificates(&["dns.test"], false);
+        let port = port.to_string();
+        let run = |ca: &[u8]| {
+            let ca: String = ca.iter().map(|byte| format!("{byte:02x}")).collect();
+            Command::new(harness())
+                .args(args)
+                .args([&port, &ca, "platform"])
+                .output()
+                .expect("spawn isolation-harness")
+        };
+        let out = run(&stranger);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("invalid peer certificate: UnknownIssuer"),
+            "{name} did not end on the certificate:\n{}\n{stderr}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert!(asked.lock().is_empty(), "{:?}", asked.lock());
+        let out = run(&ca);
+        assert!(
+            out.status.success(),
+            "{name} did not load:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(asked.lock().iter().any(|asked| asked == name), "{:?}", asked.lock());
+    }
+}
+
 /// A *spawned* child must run under the restricted token, not fall back to
 /// the inherited one: `gosub_sandbox::spawn` reports the fallback on stderr,
 /// which the harness (spawning the network process) inherits.

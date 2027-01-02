@@ -92,6 +92,10 @@ pub(crate) struct Remote {
     pub(crate) server: Option<Server>,
     /// Certificates (DER) trusted instead of the platform's, for tests.
     pub(crate) test_roots: Vec<Vec<u8>>,
+    /// Certificates (DER) the platform's verifier trusts next to the system's. Not in a normal
+    /// build, where nothing can add one.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) extra_roots: Vec<Vec<u8>>,
 }
 
 impl Default for Remote {
@@ -103,6 +107,8 @@ impl Default for Remote {
             retries: 1,
             server: None,
             test_roots: Vec::new(),
+            #[cfg(any(test, feature = "testing"))]
+            extra_roots: Vec::new(),
         }
     }
 }
@@ -471,11 +477,20 @@ impl DnsConfig {
 
     /// Trust `der`, a certificate, instead of the platform's trust store when checking the
     /// DoH or DoT server. For tests, whose servers have certificates of their own. The platform
-    /// verifier is not used, on any system, so these tests do not cover it. It could be given
-    /// such a root next to the system's: macOS would accept it, Windows is unchecked.
+    /// verifier is not used, on any system, so these tests do not cover it; those with
+    /// [`DnsConfig::trust_also`] do.
     #[cfg(any(test, feature = "testing"))]
     pub fn trust_only(&mut self, der: Vec<u8>) {
         self.remote.test_roots.push(der);
+    }
+
+    /// Have the platform's verifier trust `der`, a certificate, next to the system's when
+    /// checking the DoH or DoT server. For tests of that verifier; nothing is added to the
+    /// system's trust store. Without effect next to [`DnsConfig::trust_only`]. Unchecked on
+    /// Windows; an error on Android, whose verifier takes no such root.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn trust_also(&mut self, der: Vec<u8>) {
+        self.remote.extra_roots.push(der);
     }
 
     /// The system files this configuration was read from: `/etc/resolv.conf` in `nameservers`
