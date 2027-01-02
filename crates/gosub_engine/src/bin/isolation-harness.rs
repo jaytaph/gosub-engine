@@ -5445,6 +5445,18 @@ fn engine_remote_listeners<F: FontSystem + Default>() -> i32 {
                 return 1;
             }
 
+            // a field a script focused takes the keys: the tab is told, and does not scroll
+            answered!(
+                "document.body.insertAdjacentHTML('beforeend', '<textarea id=t>a</textarea>'); \
+                 document.getElementById('t').focus(); document.activeElement.id",
+                "t"
+            );
+            let focused = next_engine_event(&mut changes, deadline, "the focus of a script", |e| {
+                matches!(e, EngineEvent::FocusChanged { editable: true, .. })
+            });
+            if let Err(e) = focused.await {
+                eprintln!("{e}");
+                return 1;
             }
 
             println!("a click, two keys and the scripts worked on the page in its renderer");

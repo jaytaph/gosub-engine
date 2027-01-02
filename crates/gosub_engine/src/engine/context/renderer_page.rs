@@ -86,6 +86,8 @@ pub(crate) struct RendererPage<C: RenderConfiguration> {
     diagnostics: Option<crate::engine::diagnostics::PageDiagnostics>,
     /// A script changed the page since it was last drawn: see [`PageSummary::stale`].
     stale: bool,
+    /// The focused element the broker was last told of.
+    told_focus: Option<NodeId>,
 }
 
 /// The tab's media as overrides of every preference: a renderer has no settings of its own.
@@ -246,6 +248,7 @@ impl<C: RenderConfiguration> RendererPage<C> {
             parsed_in,
             diagnostics: None,
             stale: false,
+            told_focus: None,
         };
         // As the broker hit-tested it, before anything is styled.
         page_state.point_at(page.hovered_node.map(NodeId::from), None);
@@ -268,13 +271,8 @@ impl<C: RenderConfiguration> RendererPage<C> {
         self.shipper.begin(known_tiles);
         self.scroll_to(scroll);
         self.draw(RenderKind::List);
-        let moved = matches!(self.run(PageCommand::FlushAutofocus), PageUpdate::Autofocused(true));
-        let facts = self.state.facts();
-        let focus = facts.focused.filter(|_| moved).map(|target| Effect::Focus {
-            focused: true,
-            editable: facts.editable,
-            bounds: self.state.control_bounds(target),
-        });
+        self.run(PageCommand::FlushAutofocus);
+        let focus = self.moved_focus(&[]);
         self.draw(RenderKind::List);
         (self.finish("build", true), focus)
     }
@@ -426,7 +424,27 @@ impl<C: RenderConfiguration> RendererPage<C> {
         }
     }
 
-    fn finish_input(&mut self, pass_name: &str, effects: Vec<Effect>) -> InputPass {
+    /// The effect telling the broker where the focus is, when neither it nor `effects` says so:
+    /// a script moved it.
+    fn moved_focus(&mut self, effects: &[Effect]) -> Option<Effect> {
+        let facts = self.state.facts();
+        if std::mem::replace(&mut self.told_focus, facts.focused) == facts.focused {
+            return None;
+        }
+        let told = effects.iter().rev().find_map(|effect| match effect {
+            Effect::Focus { focused, editable, .. } => Some((*focused, *editable)),
+            _ => None,
+        });
+        let now = (facts.focused.is_some(), facts.editable);
+        (told != Some(now)).then(|| Effect::Focus {
+            focused: now.0,
+            editable: now.1,
+            bounds: facts.focused.and_then(|target| self.state.control_bounds(target)),
+        })
+    }
+
+    fn finish_input(&mut self, pass_name: &str, mut effects: Vec<Effect>) -> InputPass {
+        effects.extend(self.moved_focus(&effects));
         let relayouted = self.state.laid_out.is_some();
         InputPass {
             pass: self.finish(pass_name, true),
@@ -1386,6 +1404,7 @@ style=\"width:100px;height:40px\"></body>",
         let before = page.state.page_height();
         let b = page.doc().node_by_named_id("b");
         assert!(crate::engine::input::with_input(&mut page.state, |input, host| input.set_focus(host, b, true)));
+        assert!(page.moved_focus(&[]).is_some(), "told with the pass that moved it");
 
         loader.landed.store(true, std::sync::atomic::Ordering::Release);
         let out = page.media_landed((0.0, 0.0), &known);
