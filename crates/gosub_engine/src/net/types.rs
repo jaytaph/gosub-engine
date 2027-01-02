@@ -225,7 +225,8 @@ impl ResponseInfo {
     /// otherwise the URL's last path segment, otherwise `"download"`. Never a path - any
     /// directory components are stripped - and never `.` or `..`. Control characters and
     /// the invisible formatting ones are dropped: a right-to-left override would show
-    /// `invoice\u{202E}fdp.exe` in a save dialog as `invoiceexe.pdf`.
+    /// `invoice\u{202E}fdp.exe` in a save dialog as `invoiceexe.pdf`. A `:` becomes `_`:
+    /// on Windows `D:name` is a path on another drive and `name:stream` an alternate stream.
     pub fn suggested_filename(&self) -> String {
         let from_disposition = self.header("content-disposition").and_then(|v| {
             v.split(';').find_map(|part| {
@@ -253,6 +254,7 @@ impl ResponseInfo {
             .unwrap_or("")
             .chars()
             .filter(|&c| !c.is_control() && !is_invisible_format(c))
+            .map(|c| if c == ':' { '_' } else { c })
             .collect();
         let name = name.trim();
         if name.is_empty() || name == "." || name == ".." {
@@ -380,6 +382,32 @@ mod tests {
                 let name = info("https://example.org/x", &[("content-disposition", hostile)]).suggested_filename();
                 assert!(!name.contains('/'), "{hostile} -> {name}");
                 assert!(!name.contains('\\'), "{hostile} -> {name}");
+            }
+        }
+
+        /// `D:evil.exe` has no separator, but joined onto a directory on Windows it replaces it.
+        #[test]
+        fn filename_never_carries_a_drive_prefix() {
+            for (hostile, expected) in [
+                ("D:evil.exe", "D_evil.exe"),
+                ("C:..", "C_.."),
+                ("..\\\\D:evil.exe", "D_evil.exe"),
+                // The invisible character is dropped first.
+                ("D\u{FEFF}:evil.exe", "D_evil.exe"),
+                ("notes.txt:evil.exe", "notes.txt_evil.exe"),
+            ] {
+                let header = format!("attachment; filename=\"{hostile}\"");
+                let name = info("https://example.org/x", &[("content-disposition", &header)]).suggested_filename();
+                assert_eq!(name, expected, "{hostile:?} from Content-Disposition");
+                let mut components = std::path::Path::new(&name).components();
+                assert!(
+                    matches!(components.next(), Some(std::path::Component::Normal(_))),
+                    "{hostile:?} -> {name}"
+                );
+                assert!(components.next().is_none(), "{hostile:?} -> {name}");
+            }
+            for url in ["https://example.org/D:evil.exe", "https://example.org/D%3Aevil.exe"] {
+                assert_eq!(info(url, &[]).suggested_filename(), "D_evil.exe", "{url}");
             }
         }
 
