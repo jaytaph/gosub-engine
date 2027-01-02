@@ -731,6 +731,12 @@ fn check_woff2_size(bytes: &[u8], cap: u64) -> Result<(), String> {
         .and_then(|len| ctxt.read_slice(len).ok())
         .ok_or("truncated compressed data")?;
 
+    // WBITS 0010001 is invalid (RFC 7932 section 9.1), but this decoder and the one in allsorts
+    // read it as "large window" Brotli and allocate a window of up to 1 GiB before any output.
+    if compressed.first().is_some_and(|wbits| wbits & 0x7F == 0b001_0001) {
+        return Err("Brotli stream declares a large window".to_string());
+    }
+
     let mut stream = brotli_decompressor::Decompressor::new(compressed, 4096).take(cap + 1);
     let unpacked = std::io::copy(&mut stream, &mut std::io::sink()).map_err(|e| format!("brotli: {e}"))?;
     if unpacked > cap {
@@ -945,8 +951,11 @@ mod tests {
         use std::io::Write as _;
         let mut encoder = brotli::CompressorWriter::new(Vec::new(), 4096, 11, 22);
         encoder.write_all(table).unwrap();
-        let compressed = encoder.into_inner();
+        woff2_font_around(total_sfnt_size, &encoder.into_inner())
+    }
 
+    /// [`woff2_font`] around a Brotli stream that is already made.
+    fn woff2_font_around(total_sfnt_size: u32, compressed: &[u8]) -> Vec<u8> {
         // Flags 0 is `cmap`, untransformed; origLength 16 as a one-byte UIntBase128.
         let directory = [0x00u8, 16];
         let length = (48 + directory.len() + compressed.len()) as u32;
@@ -961,7 +970,7 @@ mod tests {
         font.extend_from_slice(&[0; 4]); // major/minor version
         font.extend_from_slice(&[0; 20]); // metadata and private blocks: none
         font.extend_from_slice(&directory);
-        font.extend_from_slice(&compressed);
+        font.extend_from_slice(compressed);
         font
     }
 
@@ -1026,6 +1035,35 @@ mod tests {
         let err = check_woff2_size(&font, 4096).unwrap_err();
         assert!(err.contains("Brotli"), "{err}");
         assert!(check_woff2_size(&font, 64 * 1024).is_ok());
+    }
+
+    /// A "large window" Brotli stream drops the face, whatever size its window is. Every window
+    /// of RFC 7932 is still let in.
+    #[test]
+    fn woff2_large_window_brotli_is_rejected() {
+        // A stream of no data: `len` bits of window header, then ISLAST and ISLASTEMPTY set.
+        let empty = |header: u16, len: usize| {
+            let stream = (header | (0b11 << len)).to_le_bytes();
+            woff2_font_around(64, &stream[..(len + 2).div_ceil(8)])
+        };
+
+        let url = url::Url::parse("https://example.test/font.woff2").unwrap();
+        for window in 10..=30 {
+            let font = empty(0x11 | (window << 8), 14);
+            let err = check_woff2_size(&font, MAX_WEB_FONT_SIZE).unwrap_err();
+            assert!(err.contains("large window"), "{err}");
+            assert!(decode_web_font(font, &url).is_none());
+        }
+
+        for window in 10..=24 {
+            let font = match window {
+                16 => empty(0, 1),
+                17 => empty(1, 7),
+                18.. => empty(1 | ((window - 17) << 1), 4),
+                _ => empty(1 | ((window - 8) << 4), 7),
+            };
+            assert_eq!(check_woff2_size(&font, MAX_WEB_FONT_SIZE), Ok(()), "window 2^{window}");
+        }
     }
 
     /// An over-cap `totalSfntSize` or table `origLength` drops a WOFF1 face before any inflate.
