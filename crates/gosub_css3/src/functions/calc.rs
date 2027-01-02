@@ -897,6 +897,9 @@ impl Parser<'_> {
             Tok::Value(value, unit) => {
                 let (value, unit) = (*value, unit.clone());
                 self.pos += 1;
+                // A sum holds one term per unit and a product walks them all for each factor, so a
+                // made-up unit is refused here: a sheet could invent as many as it has room for.
+                unit_datatype(&unit)?;
                 Some(match canonical(&unit, self.units) {
                     Some((canonical_unit, factor)) => Sum::term(&canonical_unit, value * factor),
                     // `%` and anything this does not know (`ch`, `cqw`, `lh`) stay as themselves.
@@ -2318,10 +2321,29 @@ mod tests {
     }
 
     #[test]
-    fn a_corrupt_body_is_returned_untouched() {
+    fn a_corrupt_body_has_no_value() {
         // `calc(10px+20px)` loses its operator in the parser today, leaving `10px20px`. That
-        // reads as one dimension with a nonsense unit, which is left exactly as it is rather
-        // than being silently "simplified" into something the author never wrote.
-        assert_eq!(parsed("10px20px").as_deref(), Some("10px20px"));
+        // reads as one dimension with a nonsense unit, which has no value, so the caller keeps
+        // the body as written.
+        assert_eq!(parsed("10px20px"), None);
+    }
+
+    #[test]
+    fn a_made_up_unit_is_not_a_term() {
+        assert_eq!(parsed("1foo"), None);
+        assert_eq!(parsed("1px + 1foo"), None);
+        assert_eq!(parsed("2 * 1foo"), None);
+        let sum = (0..100).map(|i| format!("1u{i}")).collect::<Vec<_>>().join(" + ");
+        assert_eq!(parsed(&format!("({sum}) * 2")), None);
+        // Also where the unit would have dropped out of the result.
+        let foo = |v: f64| CssValue::Unit(v, "foo".to_string());
+        assert_eq!(
+            math_function_type("sign", &[foo(1.0)], &Units::none()),
+            MathType::Invalid
+        );
+        let args = [foo(1.0), CssValue::Comma, foo(0.0), CssValue::Comma, foo(2.0)];
+        assert_eq!(math_function_type("progress", &args, &Units::none()), MathType::Invalid);
+        // A real unit that cannot be resolved yet keeps its term.
+        assert_eq!(parsed("1ch + 1cqw + 1ch"), Some("2ch + 1cqw".to_string()));
     }
 }
