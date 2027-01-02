@@ -2359,6 +2359,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                         exchange,
                     );
                     let relaid = !page.hit_regions.is_empty();
+                    if relaid {
+                        self.remote_document_meta = Some((page.summary.title.clone(), page.summary.favicon.clone()));
+                    }
                     let effects = std::mem::take(&mut self.input_effects);
                     let mut effects = effects;
                     effects.extend(page.effects.iter().cloned().map(|effect| (provenance, effect)));

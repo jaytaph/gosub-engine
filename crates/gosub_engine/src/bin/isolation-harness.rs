@@ -5256,6 +5256,7 @@ fn engine_remote_listeners<F: FontSystem + Default>() -> i32 {
                 });
                 document.addEventListener('keydown', function (e) {
                     if (e.key === 'x') { for (;;) {} }
+                    if (e.key === 't') { document.title = 'by a key'; }
                     console.log('down ' + e.key);
                 });
                 document.addEventListener('keyup', function (e) {
@@ -5417,9 +5418,11 @@ fn engine_remote_listeners<F: FontSystem + Default>() -> i32 {
             answered!("insert(); 'inserted'", "inserted");
             answered!("box.style.height", "4000px");
 
+            // what it changes may come before its answer
+            let mut changes = engine.subscribe_events();
             answered!("document.title = 'changed'", "changed");
             let titled = next_engine_event(
-                &mut events,
+                &mut changes,
                 deadline,
                 "the new title",
                 |e| matches!(e, EngineEvent::TitleChanged { title, .. } if title == "changed"),
@@ -5427,6 +5430,21 @@ fn engine_remote_listeners<F: FontSystem + Default>() -> i32 {
             if let Err(e) = titled.await {
                 eprintln!("{e}");
                 return 1;
+            }
+
+            let _ = tab.send(key("t", true)).await;
+            said!("down t");
+            let titled = next_engine_event(
+                &mut events,
+                deadline,
+                "the title of a listener",
+                |e| matches!(e, EngineEvent::TitleChanged { title, .. } if title == "by a key"),
+            );
+            if let Err(e) = titled.await {
+                eprintln!("{e}");
+                return 1;
+            }
+
             }
 
             println!("a click, two keys and the scripts worked on the page in its renderer");

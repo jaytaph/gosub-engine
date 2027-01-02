@@ -297,7 +297,7 @@ call that lends the document to change, and claims it.
 - A document in a renderer process is lent the same way, by the same code.
 - Setting `document.title` changes the `title` element. The tab's title is read when the
   navigation commits: a title set later does not reach it, except from a page in a renderer
-  process, which reports its title with each layout.
+  process, which reports its title when it was laid out again.
 - `document.cookie` is empty and setting it does nothing: the cookie jar does not reach the
   realm yet.
 
