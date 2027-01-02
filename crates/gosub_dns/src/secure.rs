@@ -210,9 +210,25 @@ impl Secure {
         }
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let inner: Arc<dyn ServerCertVerifier> = if remote.test_roots.is_empty() {
-            let platform = rustls_platform_verifier::Verifier::new(provider.clone())
-                .map_err(|e| format!("the trust store cannot be used: {e}"))?;
-            Arc::new(platform)
+            let platform = || {
+                rustls_platform_verifier::Verifier::new(provider.clone())
+                    .map_err(|e| format!("the trust store cannot be used: {e}"))
+            };
+            #[cfg(any(test, feature = "testing"))]
+            let platform = || {
+                if remote.extra_roots.is_empty() {
+                    return platform();
+                }
+                #[cfg(target_os = "android")]
+                return Err("a test root cannot be used: Android's verifier takes none".to_string());
+                #[cfg(not(target_os = "android"))]
+                {
+                    let roots = remote.extra_roots.iter().cloned().map(CertificateDer::from);
+                    rustls_platform_verifier::Verifier::new_with_extra_roots(roots, provider.clone())
+                        .map_err(|e| format!("a test root cannot be used: {e}"))
+                }
+            };
+            Arc::new(platform()?)
         } else {
             let mut roots = rustls::RootCertStore::empty();
             for der in &remote.test_roots {
