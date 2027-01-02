@@ -366,7 +366,7 @@ where
     // A BOM, a `<meta charset>` or a guess from the bytes. It may take a parse to find, so it
     // goes to the blocking pool as the parse below does.
     let scripting_enabled = cfg.scripting_enabled;
-    let detect = move || {
+    let detect = move || -> Result<_, DocumentError> {
         let (encoding, confidence) = gosub_html5::encoding::document_encoding::<C>(&buf, scripting_enabled);
         Ok((buf, encoding, confidence))
     };
