@@ -50,6 +50,7 @@ use softbuffer::Surface;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use tokio::runtime::{Builder, Runtime};
+use tokio::sync::mpsc::UnboundedSender;
 use url::Url;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -162,6 +163,18 @@ fn host_of(url: &str) -> Option<String> {
 
 // ── The application ──────────────────────────────────────────────────────────
 
+/// Passes commands on one after the other, so that a tab switch is not overtaken by the one
+/// before it.
+fn send_in_order() -> UnboundedSender<(TabHandle, TabCommand)> {
+    let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel::<(TabHandle, TabCommand)>();
+    TOKIO_RT.spawn(async move {
+        while let Some((tab, command)) = commands.recv().await {
+            let _ = tab.send(command).await;
+        }
+    });
+    tx
+}
+
 struct BrowserApp {
     engine: GosubEngine<MiniConfig>,
     zone: Zone<MiniConfig>,
@@ -172,6 +185,8 @@ struct BrowserApp {
 
     tabs: Vec<TabState>,
     active: usize,
+    /// Which tabs draw, sent in order and without holding up the window ([`send_in_order`]).
+    switches: UnboundedSender<(TabHandle, TabCommand)>,
 
     window: Option<Arc<Window>>,
     surface: Option<Surface<Arc<Window>, Arc<Window>>>,
@@ -256,8 +271,7 @@ impl BrowserApp {
             } else {
                 TabCommand::SuspendDrawing
             };
-            // waited for, so that a later switch is not overtaken by this one
-            let _ = TOKIO_RT.block_on(tab.handle.send(command));
+            let _ = self.switches.send((tab.handle.clone(), command));
         }
     }
 
@@ -1023,6 +1037,7 @@ fn main() {
         cookie_store,
         tabs: Vec::new(),
         active: 0,
+        switches: send_in_order(),
         window: None,
         surface: None,
         surface_size: (0, 0),
@@ -1033,7 +1048,9 @@ fn main() {
     for url in &urls {
         app.new_tab(Some(url.clone()));
     }
-    app.active = 0;
+    if !app.tabs.is_empty() {
+        app.show_tab(0);
+    }
 
     println!();
     println!("broker pid {} — watch the tree from outside with:", std::process::id());
