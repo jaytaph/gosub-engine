@@ -271,8 +271,9 @@ impl NetObserver for EngineEventEmitter {
                 }
                 match self.reference {
                     _ if self.background => {}
-                    // Document fetch of a navigation: the shell's load-progress signal.
-                    RequestReference::Navigation(nav_id) => {
+                    // Document fetch of a navigation: the shell's load-progress signal. What
+                    // the document loads has the same reference.
+                    RequestReference::Navigation(nav_id) if self.kind == ResourceKind::Document => {
                         let _ = self.event_tx.send(EngineEvent::Navigation {
                             tab_id: self.tab_id,
                             event: crate::engine::events::NavigationEvent::Progress {
@@ -496,6 +497,30 @@ mod tests {
             Initiator::Parser,
         );
         (emitter, rx)
+    }
+
+    /// What a document loads has the reference of its navigation, whose progress is that of the
+    /// document's own request.
+    #[test]
+    fn only_the_document_reports_the_navigations_progress() {
+        for (kind, reported) in [(ResourceKind::Document, true), (ResourceKind::Stylesheet, false)] {
+            let (event_tx, mut events) = tokio::sync::broadcast::channel(16);
+            let emitter = EngineEventEmitter::new(
+                TabId::new(),
+                RequestId::new(),
+                RequestReference::Navigation(crate::engine::types::NavigationId::new()),
+                tokio::sync::broadcast::channel(16).0,
+                event_tx,
+                kind,
+                Initiator::Parser,
+            );
+            emitter.on_event(NetEvent::Progress {
+                received_bytes: 100,
+                expected_length: Some(100),
+                elapsed: std::time::Duration::ZERO,
+            });
+            assert_eq!(events.try_recv().is_ok(), reported, "{kind:?}");
+        }
     }
 
     /// The progress event that completes a body is forwarded once, however

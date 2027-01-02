@@ -250,9 +250,16 @@ pub(crate) fn observer_for_request(
 
     // Recover the rich (kind, initiator) pair registered when the request was built;
     // sonar only carries its own coarse classification through the pipeline.
+    let primary = kind == ResourceKind::Primary;
     let (kind, initiator) = REF_REGISTRY
         .request_meta(req_id)
         .unwrap_or_else(|| (EngineResourceKind::from_net(kind), EngineInitiator::from_net(initiator)));
+    // A renderer names the kind of its loads, and they carry the page's navigation: one that
+    // says `Document` is not the navigation's own request.
+    let kind = match kind {
+        EngineResourceKind::Document if !primary => EngineResourceKind::Other,
+        kind => kind,
+    };
 
     let tab_id = request_reference_map.read().get(&reference).copied();
     let Some(tab_id) = tab_id else {
@@ -282,9 +289,7 @@ pub(crate) fn observer_for_request(
             Some(Role::Document(nav_id))
         }
         crate::net::req_ref_tracker::RequestReference::Navigation(nav_id) => Some(Role::Subresource(Some(nav_id))),
-        crate::net::req_ref_tracker::RequestReference::Document(_) => {
-            Some(Role::Subresource(REF_REGISTRY.request_navigation(req_id)))
-        }
+        crate::net::req_ref_tracker::RequestReference::Document(_) => Some(Role::Subresource(None)),
         _ => None,
     };
     let observer = match role {
@@ -298,9 +303,9 @@ pub(crate) fn observer_for_request(
     // what it does today.
     #[cfg(feature = "timing")]
     let observer = {
-        // Only the main document's request is referenced by its navigation;
-        // sub-resources reference a Document, which carries no navigation, so
-        // they record unattributed rather than against a guessed one.
+        // A document's request and its loads are referenced by its navigation.
+        // Anything else carries none, so it records unattributed rather than
+        // against a guessed one.
         // A background revalidation is no part of the navigation it refreshes.
         let scope = match reference {
             crate::net::req_ref_tracker::RequestReference::Navigation(nav_id) if !background => {
@@ -320,7 +325,8 @@ impl EngineNetContext {
     /// The identity of the tab a request's reference belongs to, and the
     /// engine reference itself. A navigation's reference is shared by its own
     /// request and the loads of the document it produces, so it alone does not
-    /// say which a request is (see `TabIdentity::cookie_context`).
+    /// say which a request is (see `TabIdentity::cookie_context`). `None`, and so
+    /// no cookies, for a page the tab left too long ago to know its document.
     fn identity_for(
         &self,
         reference: gosub_sonar::RequestReference,
@@ -331,7 +337,7 @@ impl EngineNetContext {
         let reference = REF_REGISTRY.from_net(reference)?;
         let tab_id = self.request_reference_map.read().get(&reference).copied()?;
         let identity = self.tab_identities.get(tab_id)?;
-        Some((identity, reference))
+        identity.remembers(reference).then_some((identity, reference))
     }
 }
 
@@ -1092,7 +1098,7 @@ mod fetcher_context_tests {
         );
     }
 
-    /// A renderer's load names only the tab's page. One made for page A whose observer is
+    /// A renderer's load names the navigation of its page. One made for page A whose observer is
     /// built after page B committed counts under A, not B.
     #[test]
     fn a_brokered_load_made_for_the_last_page_does_not_count_into_the_next() {
@@ -1100,19 +1106,17 @@ mod fetcher_context_tests {
         let tab = TabId::new();
         let slot = Arc::new(SecuritySlot::default());
         SECURITY.register(tab, Arc::clone(&slot));
-        let reference = RequestReference::Document(u64::MAX - 0x237);
         let map = Arc::new(RwLock::new(RequestReferenceMap::new()));
-        map.write().insert(reference, tab);
         let channel = tokio::sync::broadcast::channel(16).0;
         let load = |nav: NavigationId, at: &str| {
-            let req_id = RequestId::new();
-            REF_REGISTRY.register_navigation(req_id, nav);
+            let reference = RequestReference::Navigation(nav);
+            map.write().insert(reference, tab);
             let observer = observer_for_request(
                 &tokio::sync::broadcast::channel(16).0,
                 &channel,
                 &map,
                 REF_REGISTRY.to_net(reference),
-                req_id,
+                RequestId::new(),
                 ResourceKind::Asset,
                 Initiator::Application,
                 false,
@@ -1122,7 +1126,6 @@ mod fetcher_context_tests {
                 elapsed: std::time::Duration::ZERO,
                 url: Url::parse(at).unwrap(),
             });
-            REF_REGISTRY.forget_request(req_id);
         };
 
         let (a, b) = (NavigationId::new(), NavigationId::new());
@@ -1135,6 +1138,48 @@ mod fetcher_context_tests {
         assert_eq!(slot.get().unwrap().subresources, Default::default());
         load(b, "https://cdn.test/b.png");
         assert_eq!(slot.get().unwrap().subresources.over_tls, 1);
+        SECURITY.remove(tab);
+    }
+
+    /// A renderer names the kind of its loads. One it calls a document is still a load of its
+    /// page: it counts as one, and is not the progress of the page's navigation.
+    #[test]
+    fn a_load_named_a_document_is_not_the_navigations_own_request() {
+        use crate::net::events::NetEvent;
+        use crate::net::security::{SecuritySlot, SECURITY};
+        let (tab, nav) = (TabId::new(), NavigationId::new());
+        let slot = Arc::new(SecuritySlot::default());
+        SECURITY.register(tab, Arc::clone(&slot));
+        slot.begin(nav);
+        slot.commit(nav, &Url::parse("https://a.test/").unwrap());
+        let reference = RequestReference::Navigation(nav);
+        let map = Arc::new(RwLock::new(RequestReferenceMap::from([(reference, tab)])));
+        let (events, mut seen) = tokio::sync::broadcast::channel(16);
+
+        let req_id = RequestId::new();
+        REF_REGISTRY.register_request(req_id, EngineResourceKind::Document, EngineInitiator::Parser);
+        let observer = observer_for_request(
+            &tokio::sync::broadcast::channel(16).0,
+            &events,
+            &map,
+            REF_REGISTRY.to_net(reference),
+            req_id,
+            ResourceKind::Asset,
+            Initiator::Application,
+            false,
+        );
+        observer.on_event(NetEvent::Progress {
+            received_bytes: 5,
+            expected_length: Some(5),
+            elapsed: std::time::Duration::ZERO,
+        });
+        assert!(seen.try_recv().is_err(), "no progress of the navigation");
+        observer.on_event(NetEvent::Finished {
+            received_bytes: 5,
+            elapsed: std::time::Duration::ZERO,
+            url: Url::parse("http://cdn.test/a").unwrap(),
+        });
+        assert_eq!(slot.get().unwrap().subresources.cleartext, 1);
         SECURITY.remove(tab);
     }
 }

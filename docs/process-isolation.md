@@ -355,12 +355,11 @@ where that is compiled in), replays each event into it, bounded - strings cut,
 headers capped, a body preview no longer than the broker asked for - and
 guarantees exactly one terminal event: a request the broker cancelled, or whose
 process died, is ended here. For a streamed body the events keep arriving after
-the `Reply` that carried the head. A renderer's subresource requests name a
-document reference of the brokered loader's own; the I/O side records which tab
-that is, so they reach the embedder's resource stream attributed like the
-page's own. The embedder's request log and anything built on it (Beacon's
-developer panel, its activity strip) therefore see the same under isolation as
-without.
+the `Reply` that carried the head. A renderer's subresource requests name the
+navigation that committed their document, as in-process ones do, so they reach
+the embedder's resource stream attributed like the page's own. The embedder's
+request log and anything built on it (Beacon's developer panel, its activity
+strip) therefore see the same under isolation as without.
 
 **A request keeps who asked.** Besides its URL, method, headers and body, a
 request crosses to the network process with its initiating origin, referrer,
@@ -498,7 +497,7 @@ navigation that produced it), never from anything the requester sent.
   *document* is in is settled the same way: by the address its
   navigation's response came from (the connection's peer, carried over from
   the network process), recorded per navigation when the response arrives and
-  used for that document's loads once the tab commits it - never by resolving
+  used for that document's loads, also late ones - never by resolving
   its host again. A response that came through a proxy, or from no connection,
   places only an IP-literal host; a named one is public.
   Behind a proxy that resolves the names, the engine never sees the address a

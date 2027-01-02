@@ -132,9 +132,8 @@ enum HtmlSource {
     Spooled(crate::net::Spool),
 }
 
-/// Stream a response body to `path`, emitting `DownloadProgress` roughly every 256 KiB
-/// and `DownloadFinished` once the file is fully written. `created` is set as `path` becomes
-/// this download's file, so a cancel removes only what it wrote.
+/// Stream a response body to `file`, the open file at `path`, emitting `DownloadProgress`
+/// roughly every 256 KiB. Returns the size once the file is fully written.
 #[allow(clippy::too_many_arguments)]
 async fn stream_to_file(
     id: crate::engine::events::DownloadId,
@@ -144,19 +143,13 @@ async fn stream_to_file(
     peek_buf: crate::engine::types::PeekBuf,
     shared: Arc<crate::net::SharedBody>,
     path: &std::path::Path,
-    created: &std::sync::atomic::AtomicBool,
-) -> anyhow::Result<()> {
+    file: &mut tokio::fs::File,
+) -> anyhow::Result<u64> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const REPORT_EVERY: u64 = 256 * 1024;
     // Lossless: the body waits for the disk rather than dropping this reader.
     let mut reader = crate::net::SharedBody::combined_reader_lossless(peek_buf, shared);
-    // Before the create, not after: it runs on a blocking thread, so a cancel can drop this
-    // future with the file already made (and an old one truncated).
-    created.store(true, std::sync::atomic::Ordering::Relaxed);
-    let mut file = tokio::fs::File::create(path)
-        .await
-        .with_context(|| format!("create {}", path.display()))?;
     let mut received: u64 = 0;
     let mut last_reported: u64 = 0;
     let mut buf = vec![0u8; 64 * 1024];
@@ -180,13 +173,43 @@ async fn stream_to_file(
         }
     }
     file.flush().await.context("flush")?;
-    let _ = event_tx.send(EngineEvent::DownloadFinished {
-        tab_id,
-        id,
-        path: path.to_path_buf(),
-        received_bytes: received,
-    });
-    Ok(())
+    Ok(received)
+}
+
+/// Write a fetched body to `file`, the open file at `path`, and return its size.
+async fn write_download(
+    id: crate::engine::events::DownloadId,
+    tab_id: TabId,
+    event_tx: &crate::engine::types::EventChannel,
+    result: FetchResult,
+    path: &std::path::Path,
+    file: &mut tokio::fs::File,
+) -> anyhow::Result<u64> {
+    use tokio::io::AsyncWriteExt;
+
+    match result {
+        FetchResult::Stream { meta, peek_buf, shared } => {
+            stream_to_file(id, tab_id, event_tx, meta.content_length, peek_buf, shared, path, file).await
+        }
+        FetchResult::Buffered { body, .. } => {
+            // Buffered mode: the body is complete, so progress is a single report
+            // (keeps the shell's event sequence uniform with a streaming future).
+            let size = body.len() as u64;
+            let _ = event_tx.send(EngineEvent::DownloadProgress {
+                tab_id,
+                id,
+                received_bytes: size,
+                total_bytes: Some(size),
+            });
+            file.write_all(&body)
+                .await
+                .with_context(|| format!("write {}", path.display()))?;
+            file.flush().await.context("flush")?;
+            Ok(size)
+        }
+        // Not reached: the caller returns on it, before the file is made.
+        FetchResult::Error(e) => Err(anyhow!("{e}")),
+    }
 }
 
 /// Minimal scope guard: runs `f` on drop. Used where a task must clean up on every exit
@@ -363,8 +386,10 @@ pub struct TabWorker<C: RenderConfiguration> {
     /// Counts the documents this tab committed. A script that was sent under an earlier
     /// count ran in a page that is gone.
     script_page: u64,
-    /// Answers of the scripts that ran here, from the script thread, each with the page
-    /// it was sent to.
+    /// The scripts sent to the page's document half that it has not answered yet.
+    page_scripts_due: usize,
+    /// Answers of the scripts that ran here before there was a document, from the script thread,
+    /// each with the page it was sent to.
     local_script_replies: tokio::sync::mpsc::UnboundedSender<LocalScriptReply>,
     local_script_inbox: tokio::sync::mpsc::UnboundedReceiver<LocalScriptReply>,
     /// What the scripts of a page asked of the tab (`history.pushState`, `history.back()`),
@@ -488,8 +513,8 @@ pub struct TabWorker<C: RenderConfiguration> {
     pending_scroll: Option<PendingScroll>,
     /// Fragment navigations made while posts to the document half on its thread were
     /// unanswered, oldest first: each is made once the answers to those posts are acted on, in
-    /// the order the commands came. A command that navigates or moves in history makes them
-    /// at once; a scroll the user makes at the tab makes them at once without their scroll.
+    /// the order the commands came. A script, or a command that navigates or moves in history,
+    /// makes them at once; a scroll the user makes at the tab makes them at once without their scroll.
     waiting_navigations: std::collections::VecDeque<WaitingNavigation>,
     /// While waiting navigations are made without their scroll: the offset the user scrolled
     /// from, which the entry they leave keeps.
@@ -652,6 +677,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             remote_script_inbox,
             remote_script_next: 0,
             script_page: 0,
+            page_scripts_due: 0,
             local_script_replies,
             local_script_inbox,
             script_asks,
@@ -1196,6 +1222,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                         let thread =
                             adopt_pending(&mut self.pending_script, nav_id).unwrap_or_else(|| self.new_script_thread());
                         self.script = Some(Arc::clone(&thread));
+                        self.give_up_page_scripts();
                         self.document_in_renderer = false;
                         self.context.set_document(Arc::clone(&doc), thread);
                         self.context.set_document_referrer_policy(referrer_policy);
@@ -1213,6 +1240,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                         self.script = None;
                         // a newer navigation's thread stays for when that one commits
                         drop(adopt_pending(&mut self.pending_script, nav_id));
+                        self.give_up_page_scripts();
                         self.document_in_renderer = true;
                         #[cfg(all(feature = "process-isolation", target_os = "linux"))]
                         {
@@ -1692,6 +1720,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             let cancel = tokio_util::sync::CancellationToken::new();
             let cancelled = cancel.clone();
             let task = spawn_named("tab-download-place", async move {
+                let spool_ended = body.ended();
                 // Cancellable until the body is all written: dropping the spool stops the
                 // writing and removes its temp file. Placement, once begun, finishes.
                 let written = tokio::select! {
@@ -1708,6 +1737,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                         body.finish().await
                     } => written,
                     _ = cancelled.cancelled() => {
+                        spool_ended.await;
                         let _ = event_tx.send(EngineEvent::DownloadCancelled { tab_id, id });
                         return;
                     }
@@ -1799,88 +1829,71 @@ impl<C: RenderConfiguration> TabWorker<C> {
         let cancel = tokio_util::sync::CancellationToken::new();
         let cancelled = cancel.clone();
         let fetch_cancel = cancel.child_token();
-        let cancel_tx = self.zone_context.event_tx.clone();
-        let partial = target_path.clone();
-        // Set once the target is this download's file. A cancel before then (while the
-        // request is submitted, or waiting for headers) leaves whatever was at the path.
-        let created = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let wrote = created.clone();
         let task = spawn_named("tab-download", async move {
-            tokio::select! {
-                // First: a cancel also ends the stream with an error, which is no failed download.
-                biased;
-                // The fetch is cancelled with it; what was written so far goes.
-                _ = cancelled.cancelled() => {
-                    if created.load(std::sync::atomic::Ordering::Relaxed) {
-                        let _ = tokio::fs::remove_file(&partial).await;
-                    }
-                    let _ = cancel_tx.send(EngineEvent::DownloadCancelled { tab_id, id });
+            // Set once the target is this download's file: a cancel before then leaves whatever
+            // was at the path.
+            let mut created = false;
+            let saved = async {
+                // Remove the routing entry however the download ends.
+                let _cleanup = scopeguard(move || {
+                    reference_map.write().remove(&reference);
+                });
+
+                let fetch = async {
+                    let (_handle, rx) = submit_to_io(zone_id, Some(tab_id), req, io_tx, Some(fetch_cancel))
+                        .await
+                        .context("submit failed")?;
+                    rx.await.map_err(|_| anyhow!("fetch channel closed"))
+                };
+                let result = tokio::select! {
+                    biased;
+                    _ = cancelled.cancelled() => return Err(anyhow!("cancelled")),
+                    result = fetch => result?,
+                };
+                let meta = match &result {
+                    FetchResult::Stream { meta, .. } | FetchResult::Buffered { meta, .. } => meta,
+                    FetchResult::Error(e) => return Err(anyhow!("{e}")),
+                };
+                if meta.status != 200 {
+                    return Err(anyhow!("HTTP {} {}", meta.status, meta.status_text));
                 }
-                _ = async move {
-                    // Remove the routing entry however the download ends.
-                    let _cleanup = scopeguard(move || {
-                        reference_map.write().remove(&reference);
-                    });
 
-                    let fail = |error: String| {
-                        let _ = event_tx.send(EngineEvent::DownloadFailed { tab_id, id, error });
-                    };
-
-                    let result = match submit_to_io(zone_id, Some(tab_id), req, io_tx, Some(fetch_cancel)).await {
-                        Ok((_handle, rx)) => match rx.await {
-                            Ok(result) => result,
-                            Err(_) => return fail("fetch channel closed".into()),
-                        },
-                        Err(e) => return fail(format!("submit failed: {e}")),
-                    };
-
-                    match result {
-                        FetchResult::Stream { meta, peek_buf, shared } => {
-                            if meta.status != 200 {
-                                return fail(format!("HTTP {} {}", meta.status, meta.status_text));
-                            }
-                            if let Err(e) = stream_to_file(
-                                id,
-                                tab_id,
-                                &event_tx,
-                                meta.content_length,
-                                peek_buf,
-                                shared,
-                                &target_path,
-                                &wrote,
-                            )
-                            .await
-                            {
-                                fail(e.to_string());
-                            }
-                        }
-                        FetchResult::Buffered { meta, body } => {
-                            if meta.status != 200 {
-                                return fail(format!("HTTP {} {}", meta.status, meta.status_text));
-                            }
-                            // Buffered mode: the body is complete, so progress is a single report
-                            // (keeps the shell's event sequence uniform with a streaming future).
-                            let _ = event_tx.send(EngineEvent::DownloadProgress {
-                                tab_id,
-                                id,
-                                received_bytes: body.len() as u64,
-                                total_bytes: Some(body.len() as u64),
-                            });
-                            wrote.store(true, std::sync::atomic::Ordering::Relaxed);
-                            if let Err(e) = tokio::fs::write(&target_path, &body).await {
-                                return fail(format!("write {}: {e}", target_path.display()));
-                            }
-                            let _ = event_tx.send(EngineEvent::DownloadFinished {
-                                tab_id,
-                                id,
-                                path: target_path,
-                                received_bytes: body.len() as u64,
-                            });
-                        }
-                        FetchResult::Error(e) => fail(e.to_string()),
-                    }
-                } => {}
+                // Not stopped by a cancel: the file is made on a blocking thread, which goes on
+                // when this future is dropped, and could make it after a cancel removed it.
+                let mut file = tokio::fs::File::create(&target_path)
+                    .await
+                    .with_context(|| format!("create {}", target_path.display()))?;
+                created = true;
+                tokio::select! {
+                    biased;
+                    _ = cancelled.cancelled() => Err(anyhow!("cancelled")),
+                    written = write_download(id, tab_id, &event_tx, result, &target_path, &mut file) => written,
+                }
             }
+            .await;
+
+            let event = match saved {
+                Ok(received_bytes) => EngineEvent::DownloadFinished {
+                    tab_id,
+                    id,
+                    path: target_path,
+                    received_bytes,
+                },
+                // A cancel also ends the fetch and its stream with an error, and that can be
+                // seen before the cancel is.
+                Err(_) if cancelled.is_cancelled() => {
+                    if created {
+                        let _ = tokio::fs::remove_file(&target_path).await;
+                    }
+                    EngineEvent::DownloadCancelled { tab_id, id }
+                }
+                Err(e) => EngineEvent::DownloadFailed {
+                    tab_id,
+                    id,
+                    error: format!("{e:#}"),
+                },
+            };
+            let _ = event_tx.send(event);
         });
         self.track_download(id, cancel, task);
     }
@@ -2383,6 +2396,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 ControlFlow::Continue
             }
             TabCommand::ExecuteScript { source } => {
+                self.make_waiting_navigations();
                 self.execute_script(source);
                 ControlFlow::Continue
             }
@@ -2400,8 +2414,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
         self.services.javascript_enabled && self.zone_context.config_store.get_bool("scripting.javascript_enabled")
     }
 
-    /// `TabCommand::ExecuteScript`. The script runs on the page's script thread; its result
-    /// goes out as an event when it has one, without holding up the tab.
+    /// `TabCommand::ExecuteScript`. The script runs on the page's script thread, in turn with
+    /// the other commands to the page; its result goes out as an event when it has one, without
+    /// holding up the tab.
     fn execute_script(&mut self, source: String) {
         use crate::engine::script;
 
@@ -2419,13 +2434,21 @@ impl<C: RenderConfiguration> TabWorker<C> {
             }
         };
 
+        let url = self.script_origin();
+        let limit = self.script_time_limit();
+        if self.context.page_on_thread() {
+            self.context.execute_script(source, url, limit);
+            self.page_scripts_due += 1;
+            return;
+        }
+
+        // a tab that shows no document yet: nothing to lend the script
         let origin = ScriptOrigin {
-            url: self.script_origin(),
+            url,
             line: 0,
             element: None,
             muted_errors: false,
         };
-        let limit = self.script_time_limit();
         let (finished, done) = oneshot::channel();
         let replies = self.local_script_replies.clone();
         let sent_to = self.script_page;
@@ -2445,6 +2468,14 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 tokio::spawn(async move { thread.watch(id, limit, done).await });
             }
             Err(e) => self.send_event(script_error_event(self.tab_id, e)),
+        }
+    }
+
+    /// Answer the scripts the document half has not, now that its page is replaced: nobody waits
+    /// for them to end.
+    fn give_up_page_scripts(&mut self) {
+        for _ in 0..std::mem::take(&mut self.page_scripts_due) {
+            self.send_event(script_event(self.tab_id, Err(page_replaced())));
         }
     }
 
@@ -2822,6 +2853,10 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 self.scroll.reset(x, y);
                 self.scroll_anim_last = None;
                 self.runtime.dirty = true;
+            }
+            for result in notes.scripts {
+                self.page_scripts_due = self.page_scripts_due.saturating_sub(1);
+                self.send_event(script_event(self.tab_id, result));
             }
             for wheel in notes.wheel {
                 let _ = self.wheel_scrolls_page(wheel);
@@ -5035,10 +5070,14 @@ fn local_script_event(
     page: u64,
     result: Result<serde_json::Value, ScriptError>,
 ) -> EngineEvent {
-    if sent_to != page {
-        let gone = crate::engine::script::unavailable("the page was replaced while the script ran");
-        return script_error_event(tab_id, gone);
-    }
+    script_event(tab_id, if sent_to == page { result } else { Err(page_replaced()) })
+}
+
+fn page_replaced() -> ScriptError {
+    crate::engine::script::unavailable("the page was replaced while the script ran")
+}
+
+fn script_event(tab_id: TabId, result: Result<serde_json::Value, ScriptError>) -> EngineEvent {
     match result {
         Ok(result) => EngineEvent::ScriptResult { tab_id, result },
         Err(e) => script_error_event(tab_id, e),

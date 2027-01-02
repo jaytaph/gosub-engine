@@ -3201,6 +3201,55 @@ mod tests {
         engine.shutdown().await.expect("shutdown");
     }
 
+    /// The temp file of a cancelled offer is gone when it ends, not some time after. Seen by
+    /// the disk the spools hold, which is given back after the file goes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cancelled_offer_has_no_temp_file_left() {
+        use crate::events::{DownloadId, TabCommand};
+
+        let port = held_download_server().await;
+        let mut engine = engine_with_max_zones(1);
+        let spools = engine.context.download_spool.clone();
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+
+        let dir = tempfile::tempdir().unwrap();
+        for n in 0..8 {
+            tab.navigate(format!("http://127.0.0.1:{port}/held.bin"))
+                .await
+                .expect("navigate");
+            let (url, offer) = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match events.recv().await {
+                        Ok(EngineEvent::DownloadRequested { url, offer, .. }) => return (url, offer),
+                        Ok(_) => continue,
+                        Err(e) => panic!("event stream closed: {e}"),
+                    }
+                }
+            })
+            .await
+            .expect("no offer");
+            tab.send(TabCommand::StartDownload {
+                id: DownloadId(n),
+                url: url.to_string(),
+                target_path: dir.path().join("held.bin"),
+                offer: Some(offer),
+            })
+            .await
+            .expect("start download");
+            assert!(
+                cancel_after_progress(&tab, &mut events, DownloadId(n)).await,
+                "offer {n} was not cancelled"
+            );
+            assert_eq!(spools.used(), 0, "offer {n} still holds its temp file");
+        }
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// A save-link download can be cancelled while it arrives: it ends cancelled and the
     /// partly written file is removed.
     #[tokio::test]
@@ -3284,6 +3333,155 @@ mod tests {
                 "download {n} of {file} was not cancelled"
             );
         }
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// Saves cancelled as soon as they report progress, many at once and on several threads: the
+    /// cancel can come while the file is being made, or while the body is being read. Each still
+    /// ends cancelled, with no file left.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn saves_cancelled_at_any_point_leave_no_file() {
+        use crate::events::{DownloadId, TabCommand};
+
+        const ROUNDS: u64 = 8;
+        const AT_ONCE: u64 = 32;
+
+        let port = held_download_server().await;
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        // From a page, as the context menu offers it.
+        security_after(&tab, &mut events, format!("http://127.0.0.1:{port}/page")).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut not_cancelled = Vec::new();
+        for round in 0..ROUNDS {
+            let ids = round * AT_ONCE..(round + 1) * AT_ONCE;
+            for n in ids.clone() {
+                let file = if n % 2 == 0 { "held.bin" } else { "flowing.bin" };
+                tab.send(TabCommand::StartDownload {
+                    id: DownloadId(n),
+                    url: format!("http://127.0.0.1:{port}/{file}"),
+                    target_path: dir.path().join(format!("{n}-{file}")),
+                    offer: None,
+                })
+                .await
+                .expect("start download");
+            }
+            let mut running: std::collections::HashSet<u64> = ids.clone().collect();
+            let mut to_cancel = running.clone();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !running.is_empty() {
+                    match events.recv().await {
+                        Ok(EngineEvent::DownloadProgress { id, .. }) => {
+                            if to_cancel.remove(&id.0) {
+                                tab.send(TabCommand::CancelDownload { id }).await.expect("cancel");
+                            }
+                        }
+                        Ok(EngineEvent::DownloadCancelled { id, .. }) => {
+                            running.remove(&id.0);
+                        }
+                        Ok(
+                            event @ (EngineEvent::DownloadFailed { id, .. } | EngineEvent::DownloadFinished { id, .. }),
+                        ) => {
+                            running.remove(&id.0);
+                            not_cancelled.push(event);
+                        }
+                        Ok(_) => continue,
+                        Err(e) => panic!("event stream closed: {e}"),
+                    }
+                }
+            })
+            .await
+            .expect("a download did not end after the cancel");
+        }
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(
+            not_cancelled.is_empty() && left.is_empty(),
+            "not cancelled: {not_cancelled:?}, files left: {left:?}"
+        );
+    }
+
+    /// A link on a `file:` page, whose body comes in one piece: it reports progress and is
+    /// saved whole, and a target that cannot be made fails with the reason.
+    #[tokio::test]
+    async fn a_file_link_is_saved_and_a_bad_target_fails() {
+        use crate::events::{DownloadId, TabCommand};
+
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+
+        let dir = tempfile::tempdir().unwrap();
+        let payload = vec![9u8; 300 * 1024];
+        std::fs::write(dir.path().join("source.bin"), &payload).unwrap();
+        std::fs::write(dir.path().join("page.html"), "<html><body>page</body></html>").unwrap();
+        let file_url = |name: &str| url::Url::from_file_path(dir.path().join(name)).unwrap().to_string();
+        security_after(&tab, &mut events, file_url("page.html")).await;
+
+        let saved = dir.path().join("saved.bin");
+        let bad = dir.path().join("missing").join("saved.bin");
+        for (n, target) in [(1, &saved), (2, &bad)] {
+            tab.send(TabCommand::StartDownload {
+                id: DownloadId(n),
+                url: file_url("source.bin"),
+                target_path: target.clone(),
+                offer: None,
+            })
+            .await
+            .expect("start download");
+        }
+        let (mut progress, mut finished, mut failed) = (None, None, None);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while finished.is_none() || failed.is_none() {
+                match events.recv().await {
+                    Ok(EngineEvent::DownloadProgress {
+                        id: DownloadId(1),
+                        received_bytes,
+                        ..
+                    }) => progress = Some(received_bytes),
+                    Ok(EngineEvent::DownloadFinished {
+                        id: DownloadId(1),
+                        received_bytes,
+                        ..
+                    }) => finished = Some(received_bytes),
+                    Ok(EngineEvent::DownloadFailed {
+                        id: DownloadId(2),
+                        error,
+                        ..
+                    }) => failed = Some(error),
+                    Ok(
+                        event @ (EngineEvent::DownloadFinished { .. }
+                        | EngineEvent::DownloadFailed { .. }
+                        | EngineEvent::DownloadCancelled { .. }),
+                    ) => panic!("unexpected end: {event:?}"),
+                    Ok(_) => continue,
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("the downloads did not end");
+
+        assert_eq!(progress, Some(payload.len() as u64));
+        assert_eq!(finished, Some(payload.len() as u64));
+        assert_eq!(std::fs::read(&saved).unwrap(), payload);
+        let reason = std::fs::File::create(&bad).unwrap_err().to_string();
+        let error = failed.unwrap();
+        assert!(error.contains(&reason), "{error:?} does not say {reason:?}");
 
         engine.close_zone(zone).await;
         engine.shutdown().await.expect("shutdown");
@@ -7933,7 +8131,7 @@ mod tests {
         }
         assert!(started, "the navigation away never reached the cookie site");
 
-        // The old page's late load, as its loader stamps it.
+        // The old page's late load, under a reference that names no navigation.
         let reference = RequestReference::Document(u64::MAX - 0x5a5e);
         zone.context.request_reference_map.write().insert(reference, tab.tab_id);
         let req = FetchRequest::builder(
@@ -10961,35 +11159,220 @@ mod tests {
 
     #[cfg(feature = "js")]
     #[tokio::test]
-    async fn a_script_that_outlives_its_page_answers_with_an_error() {
+    async fn a_script_on_a_page_is_ended_at_the_limit_set_after_the_load() {
         let (mut engine, mut events, tab) = script_tab(true).await;
-        load_html(&tab, &mut events, "<html><body><p>first</p></body></html>").await;
+        let set_limit = |ms| {
+            engine
+                .settings()
+                .set_transient("scripting.max_run_ms", gosub_config::settings::Setting::UInt(ms))
+                .expect("setting");
+        };
+        // longer than `script_answer` waits
+        set_limit(600_000);
+        load_html(&tab, &mut events, "<html><body><script>1</script></body></html>").await;
+        set_limit(200);
 
-        tab.send(crate::events::TabCommand::ExecuteScript {
-            source: "const from = Date.now(); while (Date.now() - from < 1000) {} 'late'".to_owned(),
+        let (message, ..) = script_error(script_answer(&tab, &mut events, "for (;;) {}").await);
+        assert_eq!(message, "script execution was terminated");
+        assert_eq!(
+            script_value(script_answer(&tab, &mut events, "document.body.tagName").await),
+            serde_json::json!("BODY")
+        );
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// What `script_answer` says of values, errors and order holds on a page as on a tab without
+    /// a document, which runs its scripts another way.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn scripts_sent_to_a_page_answer_with_values_and_errors_in_order() {
+        use crate::events::TabCommand;
+        use serde_json::json;
+
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        engine
+            .settings()
+            .set_transient(
+                "scripting.heap_limit_bytes",
+                gosub_config::settings::Setting::UInt(32 * 1024 * 1024),
+            )
+            .expect("setting");
+        load_html(&tab, &mut events, "<html><body><p>page</p></body></html>").await;
+
+        let (message, line, column) = script_error(script_answer(&tab, &mut events, "var = 1").await);
+        assert!(message.starts_with("SyntaxError"), "{message}");
+        assert_eq!((line, column), (1, 5));
+        let (message, line, column) = script_error(script_answer(&tab, &mut events, "\n  missing()").await);
+        assert_eq!(message, "ReferenceError: missing is not defined");
+        assert_eq!((line, column), (2, 3));
+
+        for n in 0..20 {
+            tab.send(TabCommand::ExecuteScript { source: n.to_string() })
+                .await
+                .expect("send script");
+        }
+        // `script_answer` takes the first answer there is, which is not its own
+        let mut answers = vec![script_value(script_answer(&tab, &mut events, "'last'").await)];
+        for _ in 0..20 {
+            let answer = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    if let Ok(answer @ EngineEvent::ScriptResult { .. }) = events.recv().await {
+                        return script_value(answer);
+                    }
+                }
+            });
+            answers.push(answer.await.expect("not every script answered"));
+        }
+        let mut expected: Vec<_> = (0..20).map(|n| json!(f64::from(n))).collect();
+        expected.push(json!("last"));
+        assert_eq!(answers, expected);
+
+        let hoard = "(function () { const a = []; for (;;) a.push(new Array(1000).fill(0)); })()";
+        let (message, ..) = script_error(script_answer(&tab, &mut events, hoard).await);
+        assert_eq!(message, "script reached the heap limit");
+        let (message, ..) = script_error(script_answer(&tab, &mut events, "1 + 1").await);
+        assert_eq!(message, "the page's scripts were ended: they reached the heap limit");
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A fragment navigation comes after the script sent before it, as after any other command
+    /// to the page.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_fragment_navigation_waits_for_the_script_sent_before_it() {
+        use crate::engine::script::test_gate;
+        use crate::events::{NavigationEvent, TabCommand};
+
+        const GATE: &str = "a-fragment-navigation-waits-for-the-script";
+        let _open = test_gate::OpenOnDrop(GATE);
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        load_html(&tab, &mut events, "<html><body><p id=x>page</p></body></html>").await;
+        tab.send(TabCommand::ExecuteScript {
+            source: format!("console.log('gate:{GATE}'); location.hash"),
         })
         .await
         .expect("send script");
-        tab.send(crate::events::TabCommand::LoadHtml {
+        tab.navigate("https://example.test/#x").await.expect("navigate");
+        // time for the navigation to be made, if it does not wait
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        test_gate::open(GATE);
+
+        let mut seen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while seen.len() < 2 {
+                match events.recv().await {
+                    Ok(EngineEvent::ScriptResult { result, .. }) => seen.push(format!("script {result}")),
+                    Ok(EngineEvent::Navigation {
+                        event: NavigationEvent::Started { url, .. },
+                        ..
+                    }) => seen.push(format!("navigation {url}")),
+                    Ok(_) => {}
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("the script and the navigation");
+        assert_eq!(seen, ["script \"\"", "navigation https://example.test/#x"]);
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// A script sent after a fragment navigation reads the new hash, also when the navigation waits
+    /// for a script before it.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_script_sent_after_a_waiting_fragment_navigation_sees_its_hash() {
+        use crate::engine::script::test_gate;
+        use crate::events::TabCommand;
+
+        const GATE: &str = "a-script-after-a-waiting-fragment-navigation";
+        let _open = test_gate::OpenOnDrop(GATE);
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        load_html(&tab, &mut events, "<html><body><p id=x>page</p></body></html>").await;
+        let held = format!("console.log('gate:{GATE}'); location.hash");
+        tab.send(TabCommand::ExecuteScript { source: held })
+            .await
+            .expect("send script");
+        tab.navigate("https://example.test/#x").await.expect("navigate");
+        tab.send(TabCommand::ExecuteScript {
+            source: "location.hash".to_owned(),
+        })
+        .await
+        .expect("send script");
+        // the second script is posted by then, and the first still held
+        worker_caught_up(&tab, engine.subscribe_events()).await;
+        test_gate::open(GATE);
+
+        let mut seen = Vec::new();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while seen.len() < 2 {
+                match events.recv().await {
+                    Ok(EngineEvent::ScriptResult { result, .. }) => seen.push(result.to_string()),
+                    Ok(_) => {}
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("both scripts");
+        assert_eq!(seen, ["\"\"", "\"#x\""]);
+
+        engine.shutdown().await.expect("shutdown");
+    }
+
+    /// The errors come when the page is replaced: nobody waits for the script, which is held
+    /// until they are in, or for the one behind it.
+    #[cfg(feature = "js")]
+    #[tokio::test]
+    async fn a_script_that_outlives_its_page_answers_with_an_error() {
+        use crate::engine::script::test_gate;
+        use crate::events::TabCommand;
+
+        const GATE: &str = "a-script-that-outlives-its-page";
+        let _open = test_gate::OpenOnDrop(GATE);
+        let (mut engine, mut events, tab) = script_tab(true).await;
+        load_html(&tab, &mut events, "<html><body><p>first</p></body></html>").await;
+        // one that is answered is not answered again
+        assert_eq!(script_value(script_answer(&tab, &mut events, "1").await), 1.0);
+
+        for source in [format!("console.log('gate:{GATE}'); 'late'"), "'later'".to_owned()] {
+            tab.send(TabCommand::ExecuteScript { source })
+                .await
+                .expect("send script");
+        }
+        let held = tokio::time::timeout(Duration::from_secs(20), async {
+            while test_gate::waiting(GATE) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        held.await.expect("the first script runs");
+        tab.send(TabCommand::LoadHtml {
             html: "<html><body><p>next</p></body></html>".to_owned(),
             base_url: "https://example.test/next.html".into(),
         })
         .await
         .expect("load");
 
-        let answer = tokio::time::timeout(Duration::from_secs(20), async {
-            loop {
-                match events.recv().await {
-                    Ok(EngineEvent::ScriptResult { result, .. }) => return Ok(result),
-                    Ok(EngineEvent::JavaScriptError { message, .. }) => return Err(message),
-                    Ok(_) => continue,
-                    Err(e) => panic!("event stream closed: {e}"),
+        for _ in 0..2 {
+            let answer = tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    match events.recv().await {
+                        Ok(EngineEvent::ScriptResult { result, .. }) => return Ok(result),
+                        Ok(EngineEvent::JavaScriptError { message, .. }) => return Err(message),
+                        Ok(_) => continue,
+                        Err(e) => panic!("event stream closed: {e}"),
+                    }
                 }
-            }
-        })
-        .await
-        .expect("no answer to the script");
-        assert_eq!(answer, Err("the page was replaced while the script ran".to_owned()));
+            })
+            .await
+            .expect("no answer while the script is held");
+            assert_eq!(answer, Err("the page was replaced while the script ran".to_owned()));
+        }
+        assert_eq!(test_gate::waiting(GATE), 1, "the script is still there");
+        test_gate::open(GATE);
 
         // the page that replaced it runs scripts as any other
         assert_eq!(

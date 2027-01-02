@@ -4489,6 +4489,61 @@ pub(crate) mod tests {
             }
         }
 
+        /// Printing a muted rejection runs none of the page's code: it would get the reason as `this`.
+        #[test]
+        fn a_muted_rejection_is_printed_without_the_page() {
+            let mut doc = parse(PAGE);
+            let (mut host, lines) = reporting(&mut doc);
+            let other = ScriptOrigin {
+                url: "https://other.test/lib.js".to_owned(),
+                muted_errors: true,
+                ..origin()
+            };
+            host.execute_with(
+                "const take = function () { seen.push('took ' + typeof this); return 'x'; }; \
+                 for (const proto of [Error.prototype, TypeError.prototype, Object.prototype]) { \
+                   Object.defineProperty(proto, 'toString', { get: take, configurable: true }); \
+                   Object.defineProperty(proto, 'name', { get: take, configurable: true }); \
+                   Object.defineProperty(proto, 'message', { get: take, configurable: true }); \
+                   Object.defineProperty(proto, 'constructor', { get: take, configurable: true }); \
+                   Object.defineProperty(proto, Symbol.toStringTag, { get: take, configurable: true }); \
+                   Object.defineProperty(proto, Symbol.toPrimitive, { get: take, configurable: true }); } \
+                 Error.prepareStackTrace = take",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            // an error's `name` is the page's getter by now, so it is left out
+            for (reason, shown) in [
+                ("new Error('theirs')", "theirs"),
+                ("new TypeError('theirs')", "theirs"),
+                ("{ secret: 1 }", "[object Object]"),
+                ("new (class Theirs extends Error {})('theirs')", "theirs"),
+                (
+                    "new Proxy({}, { get: take, getPrototypeOf: take, has: take, getOwnPropertyDescriptor: take })",
+                    "[object Object]",
+                ),
+                ("Symbol('theirs')", "Symbol(theirs)"),
+                ("'text'", "text"),
+                ("undefined", "undefined"),
+            ] {
+                lines.lock().clear();
+                host.execute_with("seen.length = 0", &origin(), to_change(&mut doc))
+                    .unwrap();
+                host.execute_with(&format!("Promise.reject({reason})"), &other, to_change(&mut doc))
+                    .unwrap();
+                host.microtask_checkpoint_with(to_change(&mut doc)).unwrap();
+                assert_eq!(seen(&mut host, &mut doc), text(""), "{reason}");
+                let lines = lines.lock();
+                assert_eq!(lines.len(), 1, "{reason}");
+                let printed = format!("{:?}", lines[0]);
+                assert!(
+                    printed.contains(&format!("\"Uncaught (in promise) {shown}\"")),
+                    "{reason}: {printed}"
+                );
+            }
+        }
+
         /// As a script of the parser's, one a script inserted is muted as its fetch says.
         #[test]
         fn an_inserted_script_from_another_origin_is_muted() {
@@ -4589,6 +4644,151 @@ pub(crate) mod tests {
             assert_eq!(
                 lines.lock().clone(),
                 vec![line(ConsoleLevel::Error, "Uncaught Error: again")]
+            );
+        }
+
+        /// HTML 4.10.19.5: a user's click is not fired at a disabled control, nor around it. What is
+        /// in the control gets it, and a press goes everywhere.
+        #[test]
+        fn a_click_by_the_user_stops_before_a_disabled_control() {
+            let mut host = lending_host();
+            let mut doc = parse(
+                "<div id=d><button id=b><span id=in>x</span></button><input id=i><select id=s></select>\
+                 <textarea id=t></textarea><button id=m disabled>m</button><p id=p>y</p></div>",
+            );
+            host.execute_with(
+                "globalThis.seen = []; for (const id of ['d', 'b', 'in', 'i', 's', 't', 'm', 'p']) \
+                     for (const kind of ['mousedown', 'click']) document.getElementById(id) \
+                         .addEventListener(kind, (e) => seen.push(e.type + ' ' + id)); \
+                 const set = (off) => { for (const id of ['b', 'i', 's', 't']) document.getElementById(id).disabled = off }",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            for (disabled, target, done, expected) in [
+                (false, "b", true, "click b,click d"),
+                (false, "in", true, "click in,click b,click d"),
+                (true, "b", false, ""),
+                (true, "in", false, "click in"),
+                (true, "i", false, ""),
+                (true, "s", false, ""),
+                (true, "t", false, ""),
+                (true, "p", true, "click p,click d"),
+                (false, "m", false, ""),
+                (false, "i", true, "click i,click d"),
+            ] {
+                let script = format!("seen.length = 0; set({disabled})");
+                host.execute_with(&script, &origin(), to_change(&mut doc)).unwrap();
+                let mut event = MouseInput {
+                    kind: "click",
+                    target: doc.node_by_dom_id_in(NodeId::root(), &target.into()).unwrap(),
+                    button: 0,
+                    client_x: 1.0,
+                    client_y: 1.0,
+                    detail: 1,
+                };
+                let case = format!("{target}, disabled: {disabled}");
+                assert_eq!(
+                    host.dispatch_mouse_with(&event, to_change(&mut doc)),
+                    Ok(done),
+                    "{case}"
+                );
+                assert_eq!(
+                    host.execute_with("seen.join()", &origin(), to_change(&mut doc)),
+                    text(expected),
+                    "{case}"
+                );
+                event.kind = "mousedown";
+                assert_eq!(
+                    host.dispatch_mouse_with(&event, to_change(&mut doc)),
+                    Ok(true),
+                    "{case}"
+                );
+                assert_eq!(
+                    host.execute_with("seen[seen.length - 1]", &origin(), to_change(&mut doc)),
+                    text("mousedown d"),
+                    "{case}"
+                );
+            }
+            // a script's own is not fired at all
+            assert_eq!(
+                host.execute_with(
+                    "set(true); seen.length = 0; document.getElementById('b').click(); seen.length",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                Ok(ScriptValue::Number(0.0))
+            );
+        }
+
+        /// A link in a disabled button is followed: only the button is disabled. A link around it
+        /// is not, whatever in the button was clicked.
+        #[test]
+        fn a_click_by_the_user_follows_a_link_in_a_disabled_button() {
+            let mut host = lending_host();
+            let mut doc = parse(
+                "<button disabled><a href='/x'><span id=in>x</span></a><b id=text>y</b></button>\
+                 <a href='/y'><button disabled><i id=out>z</i><label id=label>l</label></button></a>",
+            );
+            for (target, done) in [("in", true), ("text", false), ("out", false), ("label", false)] {
+                let click = MouseInput {
+                    kind: "click",
+                    target: doc.node_by_dom_id_in(NodeId::root(), &target.into()).unwrap(),
+                    button: 0,
+                    client_x: 1.0,
+                    client_y: 1.0,
+                    detail: 1,
+                };
+                assert_eq!(
+                    host.dispatch_mouse_with(&click, to_change(&mut doc)),
+                    Ok(done),
+                    "{target}"
+                );
+            }
+        }
+
+        /// A click of the user's that a script kept and dispatches is the script's from then on: a
+        /// disabled control does not stop it.
+        #[test]
+        fn a_kept_click_a_script_dispatches_is_not_trusted() {
+            let mut host = lending_host();
+            let mut doc = parse("<p id=p>x</p><div id=d><button id=b disabled>y</button></div>");
+            host.execute_with(
+                "globalThis.seen = []; globalThis.kept = null; \
+                 const on = (id) => document.getElementById(id).addEventListener('click', (e) => { \
+                     seen.push(id + ' ' + e.isTrusted); kept = e; \
+                     try { e.target.dispatchEvent(e) } catch (error) { seen.push(error.name + ' ' + e.isTrusted) } }); \
+                 on('p'); on('b'); on('d'); window.addEventListener('click', (e) => seen.push('window ' + e.isTrusted))",
+                &origin(),
+                to_change(&mut doc),
+            )
+            .unwrap();
+            let click = MouseInput {
+                kind: "click",
+                target: doc.node_by_dom_id_in(NodeId::root(), &"p".into()).unwrap(),
+                button: 0,
+                client_x: 1.0,
+                client_y: 1.0,
+                detail: 1,
+            };
+            let window = "const click = kept; seen.length = 0; window.dispatchEvent(click); seen.join()";
+            assert_eq!(host.dispatch_mouse_with(&click, to_change(&mut doc)), Ok(true));
+            assert_eq!(
+                host.execute_with("seen.join()", &origin(), to_change(&mut doc)),
+                text("p true,InvalidStateError true,window true")
+            );
+            assert_eq!(
+                host.execute_with(window, &origin(), to_change(&mut doc)),
+                text("window false")
+            );
+            assert_eq!(host.dispatch_mouse_with(&click, to_change(&mut doc)), Ok(true));
+            assert_eq!(
+                host.execute_with(
+                    "seen.length = 0; document.getElementById('b').dispatchEvent(kept); seen.join()",
+                    &origin(),
+                    to_change(&mut doc)
+                ),
+                text("b false,InvalidStateError false,d false,InvalidStateError false,window false")
             );
         }
 
