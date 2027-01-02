@@ -124,7 +124,6 @@ impl Measurement for AllocBytes {
 
 /// The most bytes in use at once, above what was in use at the start. Only right for one
 /// iteration at a time (`BatchSize::PerIteration`).
-#[allow(dead_code)] // html_parser does not use it
 pub struct AllocPeak;
 impl Measurement for AllocPeak {
     type Intermediate = u64;
@@ -148,5 +147,32 @@ impl Measurement for AllocPeak {
     }
     fn formatter(&self) -> &dyn ValueFormatter {
         &CountFormatter("peak-bytes")
+    }
+}
+
+/// Bytes still in use at the end, above what was in use at the start: what the routine returns.
+/// Needs `iter_batched`, which drops the returned value after the measurement.
+#[allow(dead_code)] // tokenizer_memory does not use it
+pub struct AllocKept;
+impl Measurement for AllocKept {
+    type Intermediate = u64;
+    type Value = u64;
+    fn start(&self) -> u64 {
+        LIVE_BYTES.load(Ordering::SeqCst)
+    }
+    fn end(&self, i: u64) -> u64 {
+        LIVE_BYTES.load(Ordering::SeqCst).saturating_sub(i)
+    }
+    fn add(&self, a: &u64, b: &u64) -> u64 {
+        a + b
+    }
+    fn zero(&self) -> u64 {
+        0
+    }
+    fn to_f64(&self, v: &u64) -> f64 {
+        *v as f64
+    }
+    fn formatter(&self) -> &dyn ValueFormatter {
+        &CountFormatter("kept-bytes")
     }
 }
