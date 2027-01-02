@@ -48,7 +48,7 @@ use gosub_render_pipeline::render::backend::{
     anchored_tile_pos, tile_device_px, CachedTile, CompositeView, ExternalHandle, PlacedGpuTile,
 };
 use gosub_render_pipeline::rendertree_builder::RenderTree;
-use gosub_render_pipeline::tile_budget::{defer_tiles_outside_window, window_band};
+use gosub_render_pipeline::tile_budget::{defer_tiles_outside_band, defer_tiles_outside_window, window_band};
 use gosub_render_pipeline::tiler::TileBand;
 use gosub_render_pipeline::tiler::{TileList, TileState};
 use gosub_shared::node::NodeId;
@@ -68,6 +68,10 @@ mod page_thread;
 mod page_update;
 pub(crate) use page_thread::lender as page_lender;
 mod regions;
+#[cfg(all(feature = "process-isolation", target_os = "linux"))]
+mod renderer_page;
+#[cfg(all(feature = "process-isolation", target_os = "linux"))]
+pub(crate) use renderer_page::{PageScripts, RendererPage};
 pub(crate) mod script_layout;
 #[cfg(test)]
 #[allow(clippy::unreachable)]
@@ -425,6 +429,13 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     /// the next script.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     remote_page_lost: Arc<std::sync::atomic::AtomicU64>,
+    /// Set by a script that changed the page, in the same way: the renderer is asked for it
+    /// again.
+    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+    remote_page_changed: Arc<std::sync::atomic::AtomicU64>,
+    /// The renderer is to be asked for the whole page, as soon as no pass is out.
+    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+    remote_page_stale: bool,
     /// The thread that sends this tab's scripts to its renderer, one after the other;
     /// started with the first script.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -609,6 +620,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             remote_page_ready: false,
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
             remote_page_lost: Default::default(),
+            #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+            remote_page_changed: Default::default(),
+            #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+            remote_page_stale: false,
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
             remote_script_queue: None,
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -896,6 +911,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             self.remote_script_reports.clear();
             self.remote_page_ready = false;
             self.remote_page_lost.store(0, std::sync::atomic::Ordering::Release);
+            self.remote_page_stale = false;
         }
         // What the input of the page that is going asked for is not the next one's to act on,
         // nor what the answers of its document half on a thread asked for.
@@ -1908,6 +1924,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 self.remote_inflight = None;
                 self.remote_hover_pending = false;
                 self.remote_resize_pending = None;
+                self.remote_page_stale = false;
                 self.adopt_remote_page(page, self.raster_scale());
                 // the document is in its renderer now, and scripts can be sent to it
                 self.remote_page_ready = true;
@@ -1925,7 +1942,13 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         self.remote_scripts = scripts;
     }
 
-    /// What the document's scripts reported while a renderer loaded it, once.
+    /// Whether the renderer runs the scripts of the documents this tab loads.
+    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+    pub fn remote_runs_scripts(&self) -> bool {
+        self.remote_scripts.is_some()
+    }
+
+    /// What the document's scripts reported in its renderer, once.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     pub fn take_remote_script_reports(&mut self) -> Vec<crate::fork_server::protocol::ScriptReport> {
         std::mem::take(&mut self.remote_script_reports)
@@ -1987,6 +2010,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let remote_tab = self.remote_tab.clone();
         let resources = self.tab_resources();
         let lost = Arc::clone(&self.remote_page_lost);
+        let changed = Arc::clone(&self.remote_page_changed);
         let job: RemoteScriptJob = Box::new(move || {
             let result = (|| {
                 let site = url::Url::parse(&page_url)
@@ -1999,13 +2023,17 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 if !current() {
                     anyhow::bail!("the page was replaced before the script could run");
                 }
-                let reports = renderer.execute_script(&remote_tab, &source, max_run_ms, &resources);
+                let answer = renderer.execute_script(&remote_tab, &source, max_run_ms, &resources);
                 // The script did not run. It is not sent again; the next one finds the
                 // page loaded.
-                if matches!(&reports, Err(e) if e.is::<crate::fork_server::client::PageNotRetained>()) {
+                if matches!(&answer, Err(e) if e.is::<crate::fork_server::client::PageNotRetained>()) {
                     lost.store(started_for.wrapping_add(1), std::sync::atomic::Ordering::Release);
                 }
-                reports
+                let answer = answer?;
+                if answer.page_changed {
+                    changed.store(started_for.wrapping_add(1), std::sync::atomic::Ordering::Release);
+                }
+                Ok(answer.reports)
             })();
             done(started_for, result.map_err(|e| e.to_string()));
         });
@@ -2265,12 +2293,15 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         if self.remote_media.take_completed() {
             self.remote_media_landed.get_or_insert_with(std::time::Instant::now);
         }
-        if self
+        let settled = self
             .remote_media_landed
-            .is_some_and(|since| since.elapsed() >= REMOTE_MEDIA_SETTLE)
-            && self.remote_inflight.is_none()
-        {
+            .is_some_and(|since| since.elapsed() >= REMOTE_MEDIA_SETTLE);
+        // A script changed the page and nothing it was sent since has drawn that.
+        let changed_under = self.remote_page_changed.swap(0, std::sync::atomic::Ordering::AcqRel);
+        self.remote_page_stale |= changed_under == self.remote_epoch().wrapping_add(1);
+        if (settled || self.remote_page_stale) && self.remote_inflight.is_none() {
             self.remote_media_landed = None;
+            self.remote_page_stale = false;
             self.note_invalidate("remote-media");
             // Off the tab thread where a resident renderer allows; the
             // blocking full render is the fallback for the other modes.
@@ -2299,6 +2330,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
 
         match result {
             Ok(page) if !stale => {
+                self.remote_page_stale |= page.summary.stale;
                 // The renderer does not have this page (it replaced one that
                 // crashed or was shut down): only a full render
                 // gets the tiles back.
@@ -2328,6 +2360,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                         exchange,
                     );
                     let relaid = !page.hit_regions.is_empty();
+                    if relaid {
+                        self.remote_document_meta = Some((page.summary.title.clone(), page.summary.favicon.clone()));
+                    }
                     let effects = std::mem::take(&mut self.input_effects);
                     let mut effects = effects;
                     effects.extend(page.effects.iter().cloned().map(|effect| (provenance, effect)));
@@ -2572,6 +2607,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     fn merge_remote_pass(&mut self, page: crate::fork_server::client::RenderedPage) {
         self.remote_tile_memory
             .apply_pass(&page.evicted, page.tiles.into_iter().map(kept_tile));
+        // what its listeners said
+        self.remote_script_reports.extend(page.scripts);
         if !page.summary.layer_order.is_empty() {
             self.remote_layer_order = page.summary.layer_order;
         }
@@ -3411,6 +3448,17 @@ fn pipeline_build_scene(
     }
 }
 
+/// How much of a page a full render rasterizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RasterArea {
+    /// The viewport and the rows and columns around it a scroll can reach before the next pass.
+    Window,
+    /// The viewport alone.
+    Viewport,
+    /// All of it.
+    Page,
+}
+
 /// Stages 4-6: tile the layer list, paint the dirty tiles, and rasterize them into the tile
 /// cache. Stages 1-3 happen in [`BrowsingContext::build_layer_list`].
 #[allow(clippy::too_many_arguments)]
@@ -3419,6 +3467,7 @@ fn pipeline_build_cache(
     page_height: f64,
     viewport: &Viewport,
     (scroll_x, scroll_y): (f64, f64),
+    area: RasterArea,
     rasterizer: Option<&(dyn Rasterable + Send + Sync)>,
     strategy: RasterStrategy,
     prev_tile_cache: TilePixelCache,
@@ -3432,13 +3481,29 @@ fn pipeline_build_cache(
     let ts4 = timing_start!(gosub_shared::timing::Timing::PipelineTiling);
     let mut tile_list = TileList::from_arc(layer_list, PipelineDimension::new(tile_size, tile_size)).with_scale(scale);
     let saved_layer_list = Arc::clone(&tile_list.layer_list);
-    tile_list.cover(window_band(scroll_y, viewport.height as f64));
+    let view = PipelineRect::new(scroll_x, scroll_y, viewport.width as f64, viewport.height as f64);
+    match area {
+        RasterArea::Window => tile_list.cover(window_band(view.y, view.height)),
+        RasterArea::Viewport => tile_list.cover(TileBand::Rows {
+            lo: view.y,
+            hi: view.y + view.height,
+            vp_h: view.height,
+        }),
+        RasterArea::Page => tile_list.generate(),
+    }
     timing_stop!(ts4);
 
     // Park the rest of the page: stages 5 and 6 below only touch dirty tiles.
     // Scrolling past the window's slack re-rasters around the new position.
-    let view = PipelineRect::new(scroll_x, scroll_y, viewport.width as f64, viewport.height as f64);
-    defer_tiles_outside_window(&mut tile_list, view);
+    match area {
+        RasterArea::Window => {
+            defer_tiles_outside_window(&mut tile_list, view);
+        }
+        RasterArea::Viewport => {
+            defer_tiles_outside_band(&mut tile_list, view);
+        }
+        RasterArea::Page => {}
+    }
 
     let render_height = page_height;
     let ts5 = timing_start!(gosub_shared::timing::Timing::PipelinePainting);
@@ -4419,6 +4484,38 @@ mod tests {
                 rx,
             });
             ctx
+        }
+
+        /// A page a script changed in its renderer is asked for again, whether the script's own
+        /// answer said so or a pass that came after it; not when the page was replaced since.
+        #[test]
+        fn a_page_a_script_changed_is_asked_for_again() {
+            use std::sync::atomic::Ordering;
+            let context = || BrowsingContext::<DefaultRenderConfig>::new(settings_store::default_config());
+
+            let mut ctx = context();
+            ctx.damage = Damage::none();
+            ctx.remote_page_changed
+                .store(ctx.remote_epoch().wrapping_add(1), Ordering::Release);
+            assert!(ctx.poll_remote_passes());
+            // no renderer in this test, so it is a full render
+            assert!(!ctx.damage.is_none());
+
+            let mut ctx = context();
+            ctx.damage = Damage::none();
+            ctx.remote_page_changed
+                .store(ctx.remote_epoch().wrapping_add(1), Ordering::Release);
+            ctx.remote_epoch.fetch_add(1, Ordering::AcqRel);
+            assert!(!ctx.poll_remote_passes());
+            assert!(ctx.damage.is_none());
+
+            let mut page = empty_page();
+            page.summary.stale = true;
+            let mut ctx = answered(RemotePass::Scroll, 0.0, page);
+            ctx.damage = Damage::none();
+            ctx.poll_remote_passes();
+            assert!(ctx.poll_remote_passes());
+            assert!(!ctx.damage.is_none());
         }
 
         /// A size and a hover held back for a web page by a pass in flight are not asked of a

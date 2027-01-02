@@ -138,6 +138,19 @@ pub(crate) struct DocumentState<C: RenderConfiguration = crate::html::DefaultRen
     pub(super) tile_budget: Arc<TileBudget>,
     /// The tab's name on the telemetry firehose.
     telemetry_tab: String,
+    /// The last layout, until it is taken: what a renderer process reports of a pass.
+    #[cfg_attr(not(all(feature = "process-isolation", target_os = "linux")), allow(dead_code))]
+    pub(super) laid_out: Option<LaidOut>,
+}
+
+/// One run of stages 1-3.
+#[cfg_attr(not(all(feature = "process-isolation", target_os = "linux")), allow(dead_code))]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LaidOut {
+    /// What styling and building the render tree took; `None` when only the boxes were
+    /// computed again, on the layout tree there was.
+    pub render_tree: Option<std::time::Duration>,
+    pub took: std::time::Duration,
 }
 
 /// What the document half rendered last, handed to the tab half after each render: the tab
@@ -364,6 +377,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
             preferences: setup.preferences,
             tile_budget: Arc::new(TileBudget::new()),
             telemetry_tab: resources.telemetry_tab,
+            laid_out: None,
         };
         state.damage.rebuild();
         // The document may ask for another layout width. Its first layout is still ahead, and
@@ -888,6 +902,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
         // Install the environment that `@media` conditions and viewport-relative CSS units
         // (vw/vh/vmin/vmax, incl. inside clamp()) resolve against. Must precede parse(), which
         // computes styles for display:none filtering.
+        let started = std::time::Instant::now();
         install_media_environment(media_env);
         // Before anything is measured: a web font whose condition now holds is set in from here.
         let _ = self.register_deferred_fonts();
@@ -916,6 +931,10 @@ impl<C: RenderConfiguration> DocumentState<C> {
                 let ts3 = timing_start!(gosub_shared::timing::Timing::PipelineLayering);
                 let layer_list = Arc::new(LayerList::new(layout_tree));
                 timing_stop!(ts3);
+                self.laid_out = Some(LaidOut {
+                    render_tree: None,
+                    took: started.elapsed(),
+                });
                 return Some((layer_list, page_height));
             }
         }
@@ -930,6 +949,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
             log::error!("Failed to build render tree: {e}");
         }
         timing_stop!(ts1);
+        let render_tree_took = started.elapsed();
 
         // Stage 2: layout
         let ts2 = timing_start!(gosub_shared::timing::Timing::PipelineLayout);
@@ -952,12 +972,18 @@ impl<C: RenderConfiguration> DocumentState<C> {
         let ts3 = timing_start!(gosub_shared::timing::Timing::PipelineLayering);
         let layer_list = Arc::new(LayerList::new(layout_tree));
         timing_stop!(ts3);
+        // The new tree numbers its boxes anew: what the pointer is over is found by its node.
+        self.hover_layout_element = None;
+        self.laid_out = Some(LaidOut {
+            render_tree: Some(render_tree_took),
+            took: started.elapsed(),
+        });
         Some((layer_list, page_height))
     }
 
-    /// Full pipeline rebuild (stages 1–6): re-tiles and re-rasterizes the whole page,
+    /// Full pipeline rebuild (stages 1-6): re-tiles the page and re-rasterizes `area` of it,
     /// carrying over the previous tile-pixel cache, then clears the content dirty flags.
-    pub(super) fn rebuild_full_pipeline(&mut self) {
+    pub(super) fn rebuild_full_pipeline(&mut self, area: RasterArea) {
         self.content_generation = self.content_generation.wrapping_add(1);
         // `pipeline_build_cache` is synchronous - no await can move this work to another
         // thread mid-flight - so a thread-local scope attributes every span it records,
@@ -984,6 +1010,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
                 page_height,
                 &self.viewport,
                 (self.scroll_x, self.scroll_y),
+                area,
                 self.rasterizer.as_deref(),
                 self.raster_strategy,
                 prev_tile_cache,
@@ -992,7 +1019,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
                 self.raster_scale(),
             ));
         }
-        self.note_rastered_window();
+        self.note_rastered(area);
         self.enforce_tile_budget(true);
         self.raster_dirty = false;
         // Everything the damage described has now been redone, and the styles in the cache
@@ -1005,7 +1032,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// Falls back to a full rebuild when there is no cache to extend.
     fn extend_raster_window(&mut self) {
         let Some(old_cache) = self.pipeline_cache.take() else {
-            self.rebuild_full_pipeline();
+            self.rebuild_full_pipeline(RasterArea::Window);
             return;
         };
         let PipelineCache {
@@ -1018,7 +1045,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
 
         // Every pass here tiles the page; without a grid there is nothing to extend.
         let Some(tile_list) = tile_list else {
-            self.rebuild_full_pipeline();
+            self.rebuild_full_pipeline(RasterArea::Window);
             return;
         };
 
@@ -1042,20 +1069,26 @@ impl<C: RenderConfiguration> DocumentState<C> {
         if let (Some(zoom), Some(before), Some(after)) = (self.zoom_tiles.as_mut(), tiled_before, tiled_after) {
             zoom.forget_gained_rows(&before, &after.tiled_rows());
         }
-        self.note_rastered_window();
+        self.note_rastered(RasterArea::Window);
         // Anything evicted that fell back inside the window has just been rastered again.
         self.tile_budget.note_full_raster();
         self.enforce_tile_budget(false);
         self.raster_dirty = false;
     }
 
-    /// Record the window now rastered, so scrolling can tell when it reaches unbaked content.
-    fn note_rastered_window(&self) {
+    /// Record what is rastered now, so scrolling can tell when it reaches unbaked content.
+    fn note_rastered(&self, area: RasterArea) {
         let Some(cache) = self.pipeline_cache.as_ref() else {
             return;
         };
         let page = PipelineDimension::new(cache.page_width, cache.page_height);
-        self.tile_budget.note_rastered_window(self.page_view(), page);
+        match area {
+            RasterArea::Window => self.tile_budget.note_rastered_window(self.page_view(), page),
+            RasterArea::Viewport => self.tile_budget.note_rastered_band(self.page_view(), page),
+            RasterArea::Page => self
+                .tile_budget
+                .note_rastered_band(PipelineRect::new(0.0, 0.0, page.width, page.height), page),
+        }
     }
 
     /// Apply the `renderer.tile.cache_budget_bytes` budget to the current pipeline cache, evicting
@@ -1088,15 +1121,16 @@ impl<C: RenderConfiguration> DocumentState<C> {
     ///   and `:focus` land here.
     /// - **Raster window**: layout and paint both still hold; the scroll just moved far enough
     ///   that more of the page needs rasterizing.
-    /// - **Full pipeline** ([`DamageLevel::Layout`] and above): stages 1-6 over the whole page.
-    fn refresh_pipeline_cache(&mut self) {
+    /// - **Full pipeline** ([`DamageLevel::Layout`] and above): stages 1-6, `area` of the page
+    ///   rasterized.
+    fn refresh_pipeline_cache(&mut self, area: RasterArea) {
         self.sync_interaction();
         // The tiers that paint without styling (a repaint, a window extension) still draw
         // engine controls in the tab's colour scheme, which they read off this thread.
         install_media_environment(self.media_environment());
         let level = self.damage.level();
         if level.needs_geometry() {
-            self.rebuild_full_pipeline();
+            self.rebuild_full_pipeline(area);
         } else if self.raster_dirty {
             self.extend_raster_window();
         } else if level == DamageLevel::Paint {
@@ -1108,7 +1142,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// tiles the damage covers. Falls back to a full rebuild when there is no cache to reuse.
     fn repaint_damaged(&mut self) {
         let Some(old_cache) = self.pipeline_cache.take() else {
-            self.rebuild_full_pipeline();
+            self.rebuild_full_pipeline(RasterArea::Window);
             return;
         };
         let Some(layer_list) = old_cache.layer_list.clone() else {
@@ -1167,11 +1201,11 @@ impl<C: RenderConfiguration> DocumentState<C> {
     /// Rebuild stages 1-6 (pipeline cache) if content changed or the scroll left the raster
     /// window. Every tile backend renders through this, and so does the null backend: the tab
     /// half composites the tiles, into a display list for the latter.
-    pub fn rebuild_pipeline_cache_if_needed(&mut self) {
+    pub fn rebuild_pipeline_cache_if_needed(&mut self, area: RasterArea) {
         if self.damage.is_none() && !self.raster_dirty {
             return;
         }
-        self.refresh_pipeline_cache();
+        self.refresh_pipeline_cache(area);
         self.scene_epoch = self.scene_epoch.wrapping_add(1);
     }
 
@@ -1291,7 +1325,7 @@ impl<C: RenderConfiguration> DocumentState<C> {
 
     /// The fragment targets of the page as last laid out, for a frame: taken once per layer
     /// list, as the regions are.
-    fn frame_fragment_targets(&self) -> Option<FragmentTargets> {
+    pub(super) fn frame_fragment_targets(&self) -> Option<FragmentTargets> {
         let (Some(layer_list), Some(doc)) = (self.active_layer_list(), self.document.as_ref()) else {
             return None;
         };
@@ -1558,12 +1592,23 @@ impl<C: RenderConfiguration> DocumentState<C> {
             link_policy,
             cursor,
         } = hover;
+        // Also of the same element: a script may have changed the link under the pointer.
+        self.hover_cursor = cursor;
+        self.hover_link_url = link;
+        self.hover_link_policy = link_policy;
         // Common case: same element - skip the ancestor walk entirely.
         if new_leaf == self.hover_leaf {
             return false;
         }
 
+        // Without an element (the page was laid out since, or a renderer process was told the
+        // node alone) the boxes of the node are found in the layout.
         let old_lei = self.hover_layout_element;
+        let unplaced: Vec<NodeId> = [(self.hover_leaf, old_lei), (new_leaf, new_lei)]
+            .into_iter()
+            .filter(|(_, element)| element.is_none())
+            .filter_map(|(leaf, _)| leaf)
+            .collect();
 
         // Collect old and new ancestor chains - only these nodes need CSS cache invalidation.
         // Held locally until it is clear the change is visually significant, since a pointer
@@ -1604,9 +1649,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
             }
             _ => false,
         };
-        self.hover_cursor = cursor;
-        self.hover_link_url = link;
-        self.hover_link_policy = link_policy;
 
         // Only trigger a style recalc + repaint when a hover-sensitive node entered or left
         // the hover chain. If neither the old nor new chain touches a :hover rule, skip it.
@@ -1624,6 +1666,16 @@ impl<C: RenderConfiguration> DocumentState<C> {
             self.damage.escalate(DamageLevel::Paint);
             self.damage.add_nodes(dirty_nodes);
             self.record_element_damage([old_lei, new_lei]);
+            if !unplaced.is_empty() {
+                let boxes: Vec<_> = self.active_layer_list().map_or_else(Vec::new, |layer_list| {
+                    let elements = layer_list.layout_tree.arena.values();
+                    elements
+                        .filter(|el| unplaced.contains(&el.dom_node_id))
+                        .map(|el| Some(el.id))
+                        .collect()
+                });
+                self.record_element_damage(boxes);
+            }
         }
 
         visual_dirty

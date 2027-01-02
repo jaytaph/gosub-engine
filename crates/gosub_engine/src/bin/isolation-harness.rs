@@ -226,6 +226,7 @@ fn main() {
         "renderer-input" => with_font_backend!(renderer_input),
         "engine-remote-input" => with_font_backend!(engine_remote_input),
         "engine-remote-scripts" => with_font_backend!(engine_remote_scripts),
+        "engine-remote-listeners" => with_font_backend!(engine_remote_listeners),
         "engine-remote-controls" => with_font_backend!(engine_remote_controls),
         "engine-remote-media" => with_font_backend!(engine_remote_media),
         "engine-remote-scroll-clamp" => with_font_backend!(engine_remote_scroll_clamp),
@@ -5209,6 +5210,256 @@ fn engine_remote_scripts<F: FontSystem + Default>() -> i32 {
 
             println!("a tab that does not draw, a replaced page, a page whose renderer went and a page without JavaScript behaved");
 
+            engine.close_zone(zone).await;
+            let _ = engine.shutdown().await;
+            0
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("the fork server exists only on Linux");
+        2
+    }
+}
+
+/// The document of a resident renderer under its scripts, through the engine: a click and a
+/// key reach the page's listeners, `ExecuteScript` reads and changes the document, and each
+/// change is drawn with nothing else asking for a frame. A listener that never ends is ended,
+/// and the page goes on. The page tells its state by its height.
+fn engine_remote_listeners<F: FontSystem + Default>() -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        use gosub_config::settings::Setting;
+        use gosub_engine::events::{EngineEvent, Modifiers, MouseButton, TabCommand};
+        use gosub_engine::fork_server::protocol::ConfinementTier;
+        use gosub_engine::zone::ZoneServices;
+        use gosub_engine::GosubEngine;
+        use gosub_render_pipeline::render::backend::ExternalHandle;
+        use gosub_render_pipeline::render::backends::null::NullBackend;
+        use gosub_render_pipeline::render::DefaultCompositor;
+
+        if !cfg!(feature = "js") || !cfg!(feature = "cairo-tiles") {
+            eprintln!("engine-remote-listeners needs a script engine and a rasterizer (features js, cairo-tiles)");
+            return 2;
+        }
+        if !matches!(F::confinement(), Confinement::Full) {
+            eprintln!("engine-remote-listeners needs a Full-tier font system");
+            return 2;
+        }
+        let page = br#"<!DOCTYPE html><body style="margin:0"><div id="box" style="height:1000px"></div>
+            <script>
+                var box = document.getElementById('box');
+                var tall = function (height) { box.style.height = height + 'px'; };
+                box.addEventListener('click', function () {
+                    tall(2000);
+                    console.log('clicked, now ' + getComputedStyle(box).height);
+                });
+                document.addEventListener('keydown', function (e) {
+                    if (e.key === 'x') { for (;;) {} }
+                    if (e.key === 't') { document.title = 'by a key'; }
+                    console.log('down ' + e.key);
+                });
+                document.addEventListener('keyup', function (e) {
+                    if (e.key === 'a') { tall(3000); console.log('up ' + e.key); }
+                });
+                var insert = function () {
+                    var script = document.createElement('script');
+                    script.src = '/x.js';
+                    document.body.appendChild(script);
+                };
+                insert();
+            </script></body>"#
+            .to_vec();
+        let Ok(port) = serve_routes(vec![("/", "text/html", page, std::time::Duration::ZERO)]) else {
+            eprintln!("could not start the test server");
+            return 1;
+        };
+        let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("could not build a runtime: {e}");
+                return 1;
+            }
+        };
+        runtime.block_on(async move {
+            let compositor = Arc::new(DefaultCompositor::default());
+            let mut engine: GosubEngine<TileConfig<F>> =
+                GosubEngine::new(None, Arc::new(NullBackend::new()), Arc::clone(&compositor));
+            for (key, value) in [
+                ("security.renderer_process", Setting::Bool(true)),
+                ("scripting.max_run_ms", Setting::UInt(1000)),
+            ] {
+                if let Err(e) = engine.settings().set(key, value) {
+                    eprintln!("could not set {key}: {e}");
+                    return 1;
+                }
+            }
+            let mut events = engine.subscribe_events();
+            let mut console = engine.subscribe_console_events();
+            let Ok(run) = engine.start() else {
+                eprintln!("engine failed to start");
+                return 1;
+            };
+            tokio::spawn(run);
+            if !matches!(engine.renderer_process_tier(), Some(ConfinementTier::Full)) {
+                eprintln!("the engine did not start a Full-tier renderer fork server");
+                return 1;
+            }
+            let Ok(mut zone) = engine.zone_builder().services(ZoneServices::default()).create() else {
+                eprintln!("could not create a zone");
+                return 1;
+            };
+            let Ok(tab) = zone.tab_builder().create().await else {
+                eprintln!("could not create a tab");
+                return 1;
+            };
+            let _ = tab
+                .send(TabCommand::SetViewport {
+                    x: 0,
+                    y: 0,
+                    width: 800,
+                    height: 600,
+                })
+                .await;
+            if tab.navigate(format!("http://127.0.0.1:{port}/")).await.is_err() {
+                eprintln!("navigate failed");
+                return 1;
+            }
+            let _ = tab.send(TabCommand::ResumeDrawing { fps: 30 }).await;
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(40);
+
+            macro_rules! drawn_at {
+                ($height:expr, $after:expr) => {
+                    loop {
+                        let height = match compositor.frame_for(tab.tab_id) {
+                            Some(ExternalHandle::TileCache { page_height, .. }) => page_height,
+                            _ => 0.0,
+                        };
+                        if height == $height {
+                            break;
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            eprintln!(
+                                "after {} the frame is {height} high, not {}",
+                                $after, $height
+                            );
+                            return 1;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                };
+            }
+            macro_rules! said {
+                ($line:expr) => {
+                    match next_console_line(&mut console, deadline, $line).await {
+                        Ok(line) if line == $line => {}
+                        other => {
+                            eprintln!("{other:?} where {:?} was due", $line);
+                            return 1;
+                        }
+                    }
+                };
+            }
+            macro_rules! answered {
+                ($source:expr, $expected:expr) => {{
+                    let source = $source.to_owned();
+                    let _ = tab.send(TabCommand::ExecuteScript { source }).await;
+                    let answer = next_engine_event(&mut events, deadline, $source, |e| {
+                        matches!(
+                            e,
+                            EngineEvent::ScriptResult { .. } | EngineEvent::JavaScriptError { .. }
+                        )
+                    })
+                    .await;
+                    match answer {
+                        Ok(EngineEvent::ScriptResult { result, .. }) if result == $expected => {}
+                        other => {
+                            eprintln!("{:?} answered {other:?}, not {}", $source, $expected);
+                            return 1;
+                        }
+                    }
+                }};
+            }
+            let key = |key: &str, down: bool| {
+                let (key, code, modifiers) = (key.to_owned(), String::new(), Modifiers::empty());
+                if down {
+                    TabCommand::KeyDown { key, code, modifiers }
+                } else {
+                    TabCommand::KeyUp { key, code, modifiers }
+                }
+            };
+
+            drawn_at!(1000.0, "the page loaded");
+            let (x, y) = (50.0, 50.0);
+            let button = MouseButton::Left;
+            let _ = tab.send(TabCommand::MouseDown { x, y, button }).await;
+            let button = MouseButton::Left;
+            let _ = tab.send(TabCommand::MouseUp { x, y, button }).await;
+            said!("clicked, now 2000px");
+            drawn_at!(2000.0, "a click");
+
+            let _ = tab.send(key("a", true)).await;
+            let _ = tab.send(key("a", false)).await;
+            said!("down a");
+            said!("up a");
+            drawn_at!(3000.0, "a key");
+
+            answered!("getComputedStyle(document.getElementById('box')).height", "3000px");
+            answered!("tall(4000); getComputedStyle(box).height", "4000px");
+            drawn_at!(4000.0, "a script");
+
+            // ended at a second; the page is still the one that grew
+            let _ = tab.send(key("x", true)).await;
+            let _ = tab.send(key("b", true)).await;
+            said!("down b");
+            answered!("box.style.height", "4000px");
+
+            // fetched by nobody yet, which costs the page nothing
+            answered!("insert(); 'inserted'", "inserted");
+            answered!("box.style.height", "4000px");
+
+            // what it changes may come before its answer
+            let mut changes = engine.subscribe_events();
+            answered!("document.title = 'changed'", "changed");
+            let titled = next_engine_event(
+                &mut changes,
+                deadline,
+                "the new title",
+                |e| matches!(e, EngineEvent::TitleChanged { title, .. } if title == "changed"),
+            );
+            if let Err(e) = titled.await {
+                eprintln!("{e}");
+                return 1;
+            }
+
+            let _ = tab.send(key("t", true)).await;
+            said!("down t");
+            let titled = next_engine_event(
+                &mut events,
+                deadline,
+                "the title of a listener",
+                |e| matches!(e, EngineEvent::TitleChanged { title, .. } if title == "by a key"),
+            );
+            if let Err(e) = titled.await {
+                eprintln!("{e}");
+                return 1;
+            }
+
+            // a field a script focused takes the keys: the tab is told, and does not scroll
+            answered!(
+                "document.body.insertAdjacentHTML('beforeend', '<textarea id=t>a</textarea>'); \
+                 document.getElementById('t').focus(); document.activeElement.id",
+                "t"
+            );
+            let focused = next_engine_event(&mut changes, deadline, "the focus of a script", |e| {
+                matches!(e, EngineEvent::FocusChanged { editable: true, .. })
+            });
+            if let Err(e) = focused.await {
+                eprintln!("{e}");
+                return 1;
+            }
+
+            println!("a click, two keys and the scripts worked on the page in its renderer");
             engine.close_zone(zone).await;
             let _ = engine.shutdown().await;
             0

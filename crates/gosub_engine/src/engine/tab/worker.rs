@@ -2336,9 +2336,11 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 self.runtime.dirty = true;
                 ControlFlow::Continue
             }
-            // for the page's `keyup` listeners, which may change it; a resident renderer runs
-            // no scripts, so it is not sent there
-            TabCommand::KeyUp { key, modifiers, .. } if !self.remote_input_available() => {
+            // for the page's `keyup` listeners, which may change it; not sent to a renderer that
+            // runs none
+            TabCommand::KeyUp { key, modifiers, .. }
+                if !self.remote_input_available() || self.remote_runs_scripts() =>
+            {
                 self.forward_input(InputEvent::KeyUp {
                     key,
                     modifiers: modifiers.bits(),
@@ -2510,7 +2512,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         }
     }
 
-    /// Pass on what the document's scripts reported while its renderer loaded it.
+    /// Pass on what the document's scripts reported in its renderer.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     fn publish_remote_script_reports(&mut self) {
         for report in self.context.take_remote_script_reports() {
@@ -2801,6 +2803,18 @@ impl<C: RenderConfiguration> TabWorker<C> {
         #[cfg(all(feature = "process-isolation", target_os = "linux"))]
         {
             self.context.remote_input_available()
+        }
+        #[cfg(not(all(feature = "process-isolation", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
+    /// Whether the renderer of this tab's page runs its scripts.
+    fn remote_runs_scripts(&self) -> bool {
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        {
+            self.context.remote_runs_scripts()
         }
         #[cfg(not(all(feature = "process-isolation", target_os = "linux")))]
         {

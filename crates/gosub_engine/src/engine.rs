@@ -5,6 +5,8 @@
 mod context;
 pub(crate) use context::page_lender;
 pub(crate) use context::script_layout::ScriptLayout;
+#[cfg(all(feature = "process-isolation", target_os = "linux"))]
+pub(crate) use context::{PageScripts, RendererPage};
 pub mod damage;
 pub mod diagnostics;
 pub(crate) mod edit;

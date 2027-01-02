@@ -6,7 +6,7 @@
 
 use super::document::{DocumentState, Hover, MediaPreferences};
 use super::page_update::{PageUpdate, Repaint};
-use super::{InputProvenance, PageWheel};
+use super::{InputProvenance, PageWheel, RasterArea};
 use crate::engine::input::{EventHost as _, InputHost};
 use crate::engine::resource_pipeline::webfonts::DeferredFonts;
 use crate::engine::script::{to_json, unavailable, Scripts};
@@ -91,6 +91,11 @@ pub(crate) enum RenderKind {
     List,
     /// The GPU scene.
     Scene,
+    /// The tiles of the viewport alone, without the rows around it: one of the many sizes of a
+    /// window being resized, each of which replaces every tile.
+    Viewport,
+    /// The tiles of the whole page, for a page drawn once.
+    WholePage,
 }
 
 /// What only a document half in this process can be handed: these do not cross a process.
@@ -191,7 +196,9 @@ impl<C: RenderConfiguration> DocumentState<C> {
             }
             PageCommand::Render(kind) => {
                 match kind {
-                    RenderKind::List => self.rebuild_pipeline_cache_if_needed(),
+                    RenderKind::List => self.rebuild_pipeline_cache_if_needed(RasterArea::Window),
+                    RenderKind::Viewport => self.rebuild_pipeline_cache_if_needed(RasterArea::Viewport),
+                    RenderKind::WholePage => self.rebuild_pipeline_cache_if_needed(RasterArea::Page),
                     RenderKind::Scene => self.rebuild_scene_cache_if_needed(),
                 }
                 self.take_scroll_clamped()

@@ -51,7 +51,7 @@ pub(crate) const RENDER_GAP: Duration = Duration::from_secs(30);
 /// page's layout alone runs two-digit seconds today - the timeout is for a
 /// *wedged* renderer, and declaring a merely slow one dead kills it for
 /// nothing (the abandoned link reads as EOF in the child).
-const RESIDENT_REPLY_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const RESIDENT_REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Bounds on one render exchange, so a renderer cannot hold the tab thread
 /// or fill the broker's memory by talking forever. Generous: a heavy page
@@ -550,9 +550,11 @@ pub(crate) fn drive_render_exchange<M: RenderStream>(
             // a page problem, so fail the render rather than paper over a
             // hole in the page.
             RenderEvent::TileUnchanged(header) => {
-                let Some(kept) = known_tiles.get(header.content_hash) else {
+                let Some(mut kept) = known_tiles.get(header.content_hash) else {
                     anyhow::bail!("renderer skipped a tile we do not have (hash {})", header.content_hash);
                 };
+                // the same pixels, in a layer that may be composited another way by now
+                (kept.opacity, kept.anchor) = (header.opacity, header.anchor);
                 received.push(PageTile::Reused { header, kept });
             }
             RenderEvent::Rendered {
@@ -779,6 +781,15 @@ fn bound_effects(effects: &mut Vec<Effect>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What a script sent to a renderer came to.
+#[derive(Debug)]
+pub struct ScriptAnswer {
+    /// Console lines, then its value or its error.
+    pub reports: Vec<crate::fork_server::protocol::ScriptReport>,
+    /// It changed the page, which the renderer has not drawn since.
+    pub page_changed: bool,
+}
+
 /// Why a script did not run: the renderer does not hold the tab's page (it replaced one
 /// that crashed or was shut down). Loading it again helps.
 #[derive(Debug)]
@@ -852,9 +863,8 @@ impl PageTile {
     /// the `Bytes` owner (`Bytes::from_owner`), so the compositor blends
     /// straight out of the renderer's sealed pages.
     pub fn into_cached_tile(self) -> gosub_interface::render::backend::CachedTile {
-        // A reused tile's header is the renderer's `TileUnchanged` placeholder:
-        // what the tile looks like, its opacity and anchor included, is what
-        // this side kept from the fresh one.
+        // A reused tile's header has no size or format: those are what this side kept
+        // from the fresh one. `kept` has the opacity and anchor the header brought.
         let (header, width, height, format, pixels, opacity, anchor) = match self {
             PageTile::Fresh { header, mapping } => {
                 let (w, h, f, o, a) = (
@@ -1549,7 +1559,7 @@ impl ResidentRenderer {
         source: &str,
         max_run_ms: u64,
         loader: &dyn RenderResources,
-    ) -> anyhow::Result<Vec<crate::fork_server::protocol::ScriptReport>> {
+    ) -> anyhow::Result<ScriptAnswer> {
         let message = ToRenderer::ExecuteScript {
             tab: tab.to_string(),
             source: source.to_string(),
@@ -1562,7 +1572,10 @@ impl ResidentRenderer {
         if page.summary.no_page {
             return Err(PageNotRetained.into());
         }
-        Ok(page.scripts)
+        Ok(ScriptAnswer {
+            reports: page.scripts,
+            page_changed: page.summary.stale,
+        })
     }
 
     /// The viewport of `tab`'s retained page moved: collect what came into
@@ -1795,11 +1808,12 @@ mod tests {
             rendered(),
         ]);
 
-        let reports = renderer
+        let ScriptAnswer { reports, page_changed } = renderer
             .execute_script("tab", "1", 1000, &NoResources)
             .expect("an answer");
         far.join().expect("the far end");
 
+        assert!(!page_changed);
         let cut = "x".repeat(MAX_SCRIPT_TEXT);
         assert_eq!(
             reports,
@@ -1854,6 +1868,24 @@ mod tests {
 
         assert!(error.is::<PageNotRetained>(), "{error}");
         assert!(!renderer.is_dead());
+    }
+
+    /// A script that changed the page is told from one that did not.
+    #[test]
+    fn a_script_that_changed_the_page_says_so() {
+        let (mut renderer, far) = renderer_answering(vec![FromRenderer::Rendered {
+            summary: PageSummary {
+                stale: true,
+                ..Default::default()
+            },
+            hit_regions: Vec::new(),
+            effects: Vec::new(),
+        }]);
+        let answer = renderer
+            .execute_script("tab", "1", 1000, &NoResources)
+            .expect("an answer");
+        far.join().expect("the far end");
+        assert!(answer.page_changed);
     }
 
     /// A renderer that reports without end is one the broker gives up on.
@@ -2241,6 +2273,35 @@ mod tests {
         }
     }
 
+    /// A tile the broker has comes back in a layer with another opacity: the pixels are the
+    /// kept ones, the opacity is the new one.
+    #[test]
+    fn an_unchanged_tile_takes_its_layers_opacity() {
+        let mut memory = TileMemory::default();
+        memory.replace_with([(42, kept(4))]);
+        let header = TileHeader {
+            page_x: 0.0,
+            page_y: 0.0,
+            layer_id: 7,
+            width: 0,
+            height: 0,
+            format: TileWireFormat::Rgba8,
+            content_hash: 42,
+            opacity: 0.25,
+            anchor: TileWireAnchor::Fixed,
+        };
+        let (mut renderer, far) = renderer_answering(vec![FromRenderer::TileUnchanged(header), rendered()]);
+        let page = renderer
+            .scroll("tab", (0.0, 0.0), &NoResources, &memory)
+            .expect("a pass");
+        far.join().expect("the far end");
+
+        let (hash, tile) = page.tiles[0].keep();
+        assert_eq!((hash, tile.opacity), (42, 0.25));
+        assert!(matches!(tile.anchor, TileWireAnchor::Fixed));
+        assert_eq!(tile.pixels.len(), 4);
+    }
+
     /// A pass that evicts nothing cannot grow a tab past its budget: the
     /// oldest tiles go, and the renderer is simply not told it has them.
     #[test]
@@ -2584,8 +2645,7 @@ mod tests {
         );
     }
 
-    /// A reused tile keeps the opacity and anchor it was shipped with; the
-    /// `TileUnchanged` header carries only placeholders for them.
+    /// A reused tile is composited as its [`KeptTile`] says.
     #[test]
     fn a_reused_tile_keeps_its_opacity_and_anchor() {
         let placeholder = TileHeader {

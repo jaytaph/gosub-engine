@@ -197,6 +197,8 @@ pub fn serve<C: RenderConfiguration>(link: Endpoint) -> i32 {
                 page_y,
                 layer_id,
                 hash,
+                opacity,
+                anchor,
             } => link
                 .send(&FromForkServer::TileUnchanged(TileHeader {
                     page_x: *page_x,
@@ -208,8 +210,8 @@ pub fn serve<C: RenderConfiguration>(link: Endpoint) -> i32 {
                     height: 0,
                     format: crate::fork_server::protocol::TileWireFormat::PreMulArgb32,
                     content_hash: *hash,
-                    opacity: 1.0,
-                    anchor: crate::fork_server::protocol::TileWireAnchor::Scroll,
+                    opacity: *opacity,
+                    anchor: (*anchor).into(),
                 }))
                 .is_ok(),
             renderer::RenderedTile::Fresh { tile, hash } => {

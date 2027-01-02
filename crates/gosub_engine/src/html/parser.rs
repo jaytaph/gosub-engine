@@ -88,6 +88,23 @@ struct UntilCancelled {
     layout: Option<Box<dyn gosub_interface::script::LayoutQuery>>,
 }
 
+/// `host` as the parse of a document takes it: its scripts run until `cancel`, and read a layout
+/// styled for `environment`.
+pub(crate) fn parse_host<C: RenderConfiguration>(
+    host: Box<dyn ScriptHost>,
+    cancel: CancellationToken,
+    environment: Option<gosub_css3::media_query::MediaEnvironment>,
+) -> Box<dyn ScriptHost> {
+    Box::new(UntilCancelled {
+        host,
+        cancel,
+        layout: environment.map(|environment| {
+            Box::new(crate::engine::ScriptLayout::<C>::for_parse(environment))
+                as Box<dyn gosub_interface::script::LayoutQuery>
+        }),
+    })
+}
+
 /// `lent`, with `layout` when the parser lent none.
 fn with_layout<'a>(
     layout: &'a mut Option<Box<dyn gosub_interface::script::LayoutQuery>>,
@@ -423,14 +440,7 @@ where
                 if let Some(fetch) = &page_fetch {
                     host.fetch_requests_with(std::sync::Arc::clone(&fetch.0));
                 }
-                Box::new(UntilCancelled {
-                    host,
-                    cancel: script_cancel,
-                    layout: media_environment.map(|environment| {
-                        Box::new(crate::engine::ScriptLayout::<C>::for_parse(environment))
-                            as Box<dyn gosub_interface::script::LayoutQuery>
-                    }),
-                }) as Box<dyn ScriptHost>
+                parse_host::<C>(host, script_cancel, media_environment)
             }),
             script_sources,
         };

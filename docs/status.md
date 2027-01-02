@@ -261,10 +261,9 @@ custom elements and shadow roots, and what its scripts change in the document is
 fetch, URL, location, history, storage, text encoding, base64, Blob, crypto, DOMException,
 navigator, performance), and `gosub_web_platform` (event loop, timers, listeners; not used).
 
-**Not yet.** A page in a renderer process (process isolation, the default on Linux) runs
-only its parse's scripts, the listeners for the events the parse fires and `ExecuteScript`:
-no timers, input events, requests or storage there,
-and scripts get no layout data (the page itself is laid out). Nowhere: requests to another origin (no CORS mode), `document.write`,
+**Not yet.** In a renderer process (process isolation, the default on Linux) a page's scripts
+and listeners run, but there are no timers, requests, storage or navigation by script there.
+Nowhere: requests to another origin (no CORS mode), `document.write`,
 `document.cookie`, `alert`/`confirm`/`prompt`, `matchMedia` and the observers, element
 geometry (`getBoundingClientRect` and the like), workers, WebSockets, and V8's sandbox.
 

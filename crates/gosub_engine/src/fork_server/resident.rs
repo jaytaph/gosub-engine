@@ -2,20 +2,21 @@
 //! renders for one tab until it closes or leaves the site.
 //!
 //! The tab's page is retained after `Navigate` (see
-//! [`renderer::RetainedPage`]), so a `Scroll` only tiles, paints and
+//! [`RendererPage`]), so a `Scroll` only tiles, paints and
 //! rasterizes what came into the raster window - no parse, no layout.
 
+use crate::engine::RendererPage;
 use crate::fork_server::loader::ForkedResourceLoader;
 use crate::fork_server::protocol::{
     Effect, FromRenderer, HitRegion, PageSummary, ScriptReport, TileHeader, ToRenderer,
 };
-use crate::fork_server::renderer::{self, RenderedTile, RetainedPage};
-use crate::fork_server::scripts::{LoaderScripts, PageScripts};
+use crate::fork_server::renderer::{self, RenderedTile};
+use crate::fork_server::scripts::{page_scripts, Deadlines, Reports};
 use crate::html::RenderConfiguration;
 use gosub_interface::font_system::FontSystem;
 use gosub_ipc::Endpoint;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
@@ -31,12 +32,13 @@ const MEDIA_CACHE_BUDGET: usize = 64 * 1024 * 1024;
 const REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The longest one input pass may run: a keystroke that takes longer than
-/// this on a retained page is a wedged renderer, not a slow one. Re-armed
-/// over [`REQUEST_DEADLINE`] for `Input` only.
+/// this on a retained page is a wedged renderer, not a slow one. What the
+/// page's listeners take does not count. Re-armed over [`REQUEST_DEADLINE`].
 const INPUT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// One incremental request, bound to run against a tab's retained page.
-type PagePass<C> = Box<dyn FnOnce(&mut RetainedPage<C>) -> renderer::RenderPass>;
+/// The longest one may run with its listeners: less than the broker waits for an answer.
+const INPUT_IN_ALL: std::time::Duration = std::time::Duration::from_secs(30);
+const _: () = assert!(INPUT_IN_ALL.as_secs() < crate::fork_server::client::RESIDENT_REPLY_TIMEOUT.as_secs());
 
 /// This renderer's `ps` name: `renderer-<6 hex>`, drawn once per process.
 /// Deliberately not the site or tab: the process list is visible to every
@@ -74,12 +76,13 @@ pub fn serve<C: RenderConfiguration>(
     let _ = label; // the site; the process is named after itself
     let comm = comm();
 
-    let mut pages: HashMap<String, RetainedPage<C>> = HashMap::new();
-    // The media store's partition for each tab's document: the store outlives a document, and
+    // The one page this process renders, and its tab.
+    let mut shown: Option<(String, RendererPage<C>)> = None;
+    // The media store's partition for the page's document: the store outlives a document, and
     // one document's answer for a URL is not another's.
-    let mut documents: HashMap<String, u64> = HashMap::new();
-    // The script host of each tab's document, for as long as its page is retained.
-    let mut scripts: HashMap<String, PageScripts> = HashMap::new();
+    let mut partition: Option<u64> = None;
+    let reports = Arc::new(Mutex::new(Reports::default()));
+    let deadlines = Arc::new(Mutex::new(request_deadlines(REQUEST_DEADLINE, REQUEST_DEADLINE)));
     loop {
         let request = link.lock().recv::<ToRenderer>();
         let request = match request {
@@ -92,7 +95,7 @@ pub fn serve<C: RenderConfiguration>(
         if gosub_sandbox::arm_deadline(REQUEST_DEADLINE).is_err() {
             gosub_sandbox::exit_now(1);
         }
-        let request_ends = std::time::Instant::now() + REQUEST_DEADLINE;
+        *deadlines.lock() = request_deadlines(REQUEST_DEADLINE, REQUEST_DEADLINE);
         match request {
             ToRenderer::Shutdown => gosub_sandbox::exit_now(0),
             ToRenderer::CrashForTest => gosub_sandbox::exit_now(139),
@@ -122,30 +125,19 @@ pub fn serve<C: RenderConfiguration>(
                 // A new page: what earlier pages decoded is dead weight past
                 // the budget, and this process lives as long as the tab stays on the site.
                 media_store.trim(MEDIA_CACHE_BUDGET);
-                let partition = document_partition(&tab, &url, document);
-                // The tab's last document is not shown again: a reload is a new one.
-                if let Some(last) = documents
-                    .insert(tab.clone(), partition)
-                    .filter(|last| *last != partition)
-                {
+                let document = document_partition(&tab, &url, document);
+                // The last document is not shown again: a reload is a new one.
+                if let Some(last) = partition.replace(document).filter(|last| *last != document) {
                     media_store.drop_partition(last);
                 }
-                media_store.set_partition(partition);
+                media_store.set_partition(document);
                 let known_tiles: HashSet<u64> = known_tiles.into_iter().collect();
-                // The previous document's host goes first: one script heap per tab.
-                scripts.remove(&tab);
-                let page_scripts =
-                    script_settings.and_then(|settings| PageScripts::new::<C>(settings, &url, request_ends));
-                let parser = gosub_html5::parser::Html5ParserOptions {
-                    scripting_enabled: script_settings.is_some(),
-                    stylesheets: None,
-                    scripts: page_scripts.as_ref().map(PageScripts::for_parser),
-                    script_sources: page_scripts.as_ref().map(|_| {
-                        let loader = Arc::clone(&forked_loader) as Arc<dyn crate::net::resource_loader::ResourceLoader>;
-                        Arc::new(LoaderScripts(loader)) as Arc<dyn gosub_html5::parser::ScriptSource>
-                    }),
-                };
-                let mut page = RetainedPage::<C>::build_with(
+                // The previous page's script host goes first: one script heap per process.
+                drop(shown.take());
+                let loader = Arc::clone(&forked_loader) as Arc<dyn crate::net::resource_loader::ResourceLoader>;
+                let scripts = script_settings
+                    .map(|settings| page_scripts::<C>(settings, Arc::clone(&loader), &reports, &deadlines));
+                let mut page = RendererPage::<C>::build(
                     renderer::PageRequest {
                         html: &html,
                         page_url: &url,
@@ -158,31 +150,19 @@ pub fn serve<C: RenderConfiguration>(
                     },
                     Arc::clone(&fonts),
                     Arc::clone(&media_store),
-                    Arc::clone(&forked_loader) as Arc<dyn crate::net::resource_loader::ResourceLoader>,
-                    parser,
+                    loader,
+                    script_settings.is_some(),
+                    scripts,
                 );
-                let reports = page_scripts.as_ref().map(PageScripts::take_reports).unwrap_or_default();
-                if let Some(page_scripts) = page_scripts {
-                    scripts.insert(tab.clone(), page_scripts);
-                }
-                // The page's first update of the rendering: autofocus, then the frame.
-                let focus = page.flush_autofocus();
-                let pass = page.render(Some((scroll_x, scroll_y)), &known_tiles);
-                let hit_regions = page.hit_regions.clone();
-                pages.insert(tab, page);
-                if !send_script_reports(&mut link.lock(), reports) {
-                    gosub_sandbox::exit_now(1);
-                }
-                if !stream_rendered(
-                    &mut link.lock(),
-                    &pass.tiles,
-                    &pass.evicted,
-                    pass.summary,
-                    hit_regions,
+                let (pass, focus) = page.first_render((scroll_x, scroll_y), &known_tiles);
+                answer(
+                    &link,
+                    &reports,
+                    pass,
+                    page.hit_regions().to_vec(),
                     focus.into_iter().collect(),
-                ) {
-                    gosub_sandbox::exit_now(1);
-                }
+                );
+                shown = Some((tab, page));
             }
             ToRenderer::Input {
                 tab,
@@ -191,35 +171,22 @@ pub fn serve<C: RenderConfiguration>(
                 known_tiles,
                 event,
             } => {
-                media_store.set_partition(documents.get(&tab).copied().unwrap_or_default());
-                if gosub_sandbox::arm_deadline(INPUT_DEADLINE).is_err() {
-                    gosub_sandbox::exit_now(1);
-                }
+                let page = page_of(&mut shown, &tab);
+                // The page's listeners have their own limit on top of it.
+                arm_input_deadline(&deadlines);
                 let known: HashSet<u64> = known_tiles.into_iter().collect();
-                let (pass, hit_regions, effects) = match pages.get_mut(&tab) {
-                    Some(page) => {
-                        let out = page.input((scroll_x, scroll_y), &known, event);
-                        // The geometry changed only when the page was laid out again;
-                        // the broker keeps the regions it has otherwise.
-                        let regions = if out.relayouted {
-                            page.hit_regions.clone()
-                        } else {
-                            Vec::new()
-                        };
-                        (out.pass, regions, out.effects)
-                    }
-                    None => (no_page_pass(), Vec::new(), Vec::new()),
-                };
-                if !stream_rendered(
-                    &mut link.lock(),
-                    &pass.tiles,
-                    &pass.evicted,
-                    pass.summary,
-                    hit_regions,
-                    effects,
-                ) {
-                    gosub_sandbox::exit_now(1);
-                }
+                let (pass, regions, effects) = page.map_or_else(no_page, |page| {
+                    let out = page.input((scroll_x, scroll_y), &known, event);
+                    // The geometry changed only when the page was laid out again;
+                    // the broker keeps the regions it has otherwise.
+                    let regions = if out.relayouted {
+                        page.hit_regions().to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    (out.pass, regions, out.effects)
+                });
+                answer(&link, &reports, pass, regions, effects);
             }
             ToRenderer::Resize {
                 tab,
@@ -231,35 +198,15 @@ pub fn serve<C: RenderConfiguration>(
                 scroll_y,
                 known_tiles,
             } => {
-                media_store.set_partition(documents.get(&tab).copied().unwrap_or_default());
                 // Bounded like input: a layout is what it costs.
-                if gosub_sandbox::arm_deadline(INPUT_DEADLINE).is_err() {
-                    gosub_sandbox::exit_now(1);
-                }
+                arm_input_deadline(&deadlines);
                 let known: HashSet<u64> = known_tiles.into_iter().collect();
-                let (pass, hit_regions) = match pages.get_mut(&tab) {
-                    Some(page) => {
-                        let out = page.resize(
-                            (viewport_width, viewport_height),
-                            dpr,
-                            media,
-                            (scroll_x, scroll_y),
-                            &known,
-                        );
-                        (out.pass, page.hit_regions.clone())
-                    }
-                    None => (no_page_pass(), Vec::new()),
-                };
-                if !stream_rendered(
-                    &mut link.lock(),
-                    &pass.tiles,
-                    &pass.evicted,
-                    pass.summary,
-                    hit_regions,
-                    Vec::new(),
-                ) {
-                    gosub_sandbox::exit_now(1);
-                }
+                let size = (viewport_width, viewport_height);
+                let (pass, regions, effects) = page_of(&mut shown, &tab).map_or_else(no_page, |page| {
+                    let out = page.resize(size, dpr, media, (scroll_x, scroll_y), &known);
+                    (out.pass, page.hit_regions().to_vec(), out.effects)
+                });
+                answer(&link, &reports, pass, regions, effects);
             }
             ToRenderer::MediaLanded {
                 tab,
@@ -267,72 +214,48 @@ pub fn serve<C: RenderConfiguration>(
                 scroll_y,
                 known_tiles,
             } => {
-                media_store.set_partition(documents.get(&tab).copied().unwrap_or_default());
                 // Bounded like a resize: the page is laid out again, nothing is parsed.
-                if gosub_sandbox::arm_deadline(INPUT_DEADLINE).is_err() {
-                    gosub_sandbox::exit_now(1);
-                }
+                arm_input_deadline(&deadlines);
                 let known: HashSet<u64> = known_tiles.into_iter().collect();
-                let (pass, hit_regions) = match pages.get_mut(&tab) {
-                    Some(page) => {
-                        let out = page.media_landed((scroll_x, scroll_y), &known);
-                        (out.pass, page.hit_regions.clone())
-                    }
-                    None => (no_page_pass(), Vec::new()),
-                };
-                if !stream_rendered(
-                    &mut link.lock(),
-                    &pass.tiles,
-                    &pass.evicted,
-                    pass.summary,
-                    hit_regions,
-                    Vec::new(),
-                ) {
-                    gosub_sandbox::exit_now(1);
-                }
+                let (pass, regions, effects) = page_of(&mut shown, &tab).map_or_else(no_page, |page| {
+                    let out = page.media_landed((scroll_x, scroll_y), &known);
+                    (out.pass, page.hit_regions().to_vec(), out.effects)
+                });
+                answer(&link, &reports, pass, regions, effects);
             }
             ToRenderer::ExecuteScript {
                 tab,
                 source,
                 max_run_ms,
             } => {
-                let reports = match scripts.get(&tab) {
-                    Some(page_scripts) => {
-                        page_scripts.begin_request(request_ends);
-                        page_scripts.execute(&source, std::time::Duration::from_millis(max_run_ms));
-                        page_scripts.take_reports()
-                    }
-                    // never loaded here with scripts, or let go of with its page
-                    None => vec![ScriptReport::Error {
-                        message: "this tab's document runs no scripts in its renderer".to_owned(),
-                        line: 0,
-                        column: 0,
-                    }],
-                };
+                let limit = std::time::Duration::from_millis(max_run_ms);
                 // without the page the broker has it loaded again before the next script
-                let closing = if pages.contains_key(&tab) {
-                    PageSummary::default()
-                } else {
-                    no_page_pass().summary
-                };
-                if !send_script_reports(&mut link.lock(), reports)
-                    || !stream_rendered(&mut link.lock(), &[], &[], closing, Vec::new(), Vec::new())
-                {
-                    gosub_sandbox::exit_now(1);
+                let (mut pass, regions, effects) = no_page();
+                if let Some(page) = page_of(&mut shown, &tab) {
+                    let result = page.execute_script(&source, limit);
+                    reports.lock().answer(result);
+                    pass.summary = PageSummary {
+                        stale: page.is_stale(),
+                        ..PageSummary::default()
+                    };
                 }
+                answer(&link, &reports, pass, regions, effects);
             }
+            // Hit regions are not sent with these two: nothing is laid out again.
             ToRenderer::Scroll {
                 tab,
                 scroll_x,
                 scroll_y,
             } => {
-                media_store.set_partition(documents.get(&tab).copied().unwrap_or_default());
-                let run: PagePass<C> = Box::new(move |page| page.render(Some((scroll_x, scroll_y)), &HashSet::new()));
-                incremental_pass(&link, &mut pages, tab, run);
+                let pass = page_of(&mut shown, &tab).map_or_else(
+                    || no_page().0,
+                    |page| page.render(Some((scroll_x, scroll_y)), &HashSet::new()),
+                );
+                answer(&link, &reports, pass, Vec::new(), Vec::new());
             }
             ToRenderer::Hover { tab, node } => {
-                media_store.set_partition(documents.get(&tab).copied().unwrap_or_default());
-                incremental_pass(&link, &mut pages, tab, Box::new(move |page| page.hover(node)));
+                let pass = page_of(&mut shown, &tab).map_or_else(|| no_page().0, |page| page.hover(node));
+                answer(&link, &reports, pass, Vec::new(), Vec::new());
             }
         }
         gosub_sandbox::disarm_deadline();
@@ -357,43 +280,62 @@ fn document_partition(tab: &str, url: &str, document: u64) -> u64 {
     hasher.finish()
 }
 
-/// Run a scroll or hover pass over `tab`'s retained page and stream it out. A tab with no
-/// retained page (never navigated, or closed) gets an empty pass, so the exchange still
-/// completes. Exits the process when the link is gone.
-fn incremental_pass<C: RenderConfiguration>(
-    link: &Mutex<Endpoint>,
-    pages: &mut HashMap<String, RetainedPage<C>>,
-    tab: String,
-    run: PagePass<C>,
-) {
-    let pass = match pages.get_mut(&tab) {
-        Some(page) => run(page),
-        None => no_page_pass(),
-    };
-    // Hit regions travel with the navigate pass only; the broker
-    // keeps those and ignores any sent here.
-    if !stream_rendered(
-        &mut link.lock(),
-        &pass.tiles,
-        &pass.evicted,
-        pass.summary,
-        Vec::new(),
-        Vec::new(),
-    ) {
-        gosub_sandbox::exit_now(1);
-    }
+/// The page, when it is `tab`'s. It is not for a tab that never navigated here.
+fn page_of<'a, C: RenderConfiguration>(
+    shown: &'a mut Option<(String, RendererPage<C>)>,
+    tab: &str,
+) -> Option<&'a mut RendererPage<C>> {
+    shown.as_mut().filter(|(of, _)| of == tab).map(|(_, page)| page)
 }
 
-/// The answer for a tab with no retained page (never navigated, or let go
-/// of): an empty pass that says so, so the exchange still completes.
-fn no_page_pass() -> renderer::RenderPass {
-    renderer::RenderPass {
+/// What the broker gets for a tab without a page here: an empty pass that says so, so the
+/// exchange still completes.
+fn no_page() -> (renderer::RenderPass, Vec<HitRegion>, Vec<Effect>) {
+    let pass = renderer::RenderPass {
         summary: PageSummary {
             no_page: true,
             ..PageSummary::default()
         },
         tiles: Vec::new(),
         evicted: Vec::new(),
+    };
+    (pass, Vec::new(), Vec::new())
+}
+
+/// A request that begins now and may take `own` besides its scripts, `in_all` with them.
+fn request_deadlines(own: std::time::Duration, in_all: std::time::Duration) -> Deadlines {
+    Deadlines::new(std::time::Instant::now(), own, in_all)
+}
+
+fn arm_input_deadline(deadlines: &Mutex<Deadlines>) {
+    *deadlines.lock() = request_deadlines(INPUT_DEADLINE, INPUT_IN_ALL);
+    if gosub_sandbox::arm_deadline(INPUT_DEADLINE).is_err() {
+        gosub_sandbox::exit_now(1);
+    }
+}
+
+/// Answer a request: what the page's scripts reported meanwhile, then the pass. Exits the
+/// process when the link is gone.
+fn answer(
+    link: &Mutex<Endpoint>,
+    reports: &Mutex<Reports>,
+    pass: renderer::RenderPass,
+    hit_regions: Vec<HitRegion>,
+    effects: Vec<Effect>,
+) {
+    let reports = reports.lock().take();
+    let mut link = link.lock();
+    if !send_script_reports(&mut link, reports)
+        || !stream_rendered(
+            &mut link,
+            &pass.tiles,
+            &pass.evicted,
+            pass.summary,
+            hit_regions,
+            effects,
+        )
+    {
+        gosub_sandbox::exit_now(1);
     }
 }
 
@@ -427,10 +369,14 @@ pub(super) fn stream_rendered(
                 page_y,
                 layer_id,
                 hash,
+                opacity,
+                anchor,
             } => link
-                .send(&FromRenderer::TileUnchanged(unchanged_header(
-                    *page_x, *page_y, *layer_id, *hash,
-                )))
+                .send(&FromRenderer::TileUnchanged(TileHeader {
+                    opacity: *opacity,
+                    anchor: (*anchor).into(),
+                    ..unchanged_header(*page_x, *page_y, *layer_id, *hash)
+                }))
                 .is_ok(),
             RenderedTile::Fresh { tile, hash } => {
                 let gosub_render_pipeline::common::texture::TilePixels::Cpu(bytes) = &tile.pixels else {

@@ -445,7 +445,8 @@ body past 1 MiB drops its navigation whole, a rectangle that is not a number
 drops its effect. A multipart body comes as its entries (the broker picks the
 boundary and encodes it) and is measured as it will be sent, delimiters,
 headers and CRLFs included. A pass is held to a 5 s deadline in the renderer,
-against the 120 s a render gets. The renderer keeps a page's focus and gestures with the page:
+against the 120 s a render gets. What the page's listeners take comes on top: each has the
+script time limit, and all of it together stays within 30 s. The renderer keeps a page's focus and gestures with the page:
 one that replaced another and does not hold the page answers input with `no_page`, and
 the broker renders it afresh, unfocused.
 
