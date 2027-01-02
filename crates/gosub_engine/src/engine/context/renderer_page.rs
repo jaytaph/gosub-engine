@@ -493,6 +493,7 @@ impl<C: RenderConfiguration> RendererPage<C> {
             .shipper
             .finish(cache.map_or(&mut nothing, |cache| &mut cache.tiles), far);
 
+        let has_geometry = self.state.laid_out.is_some();
         let mut timings = Vec::new();
         if let Some(parse) = self.parsed_in.take() {
             timings.push(("build.parse".to_owned(), parse));
@@ -517,6 +518,7 @@ impl<C: RenderConfiguration> RendererPage<C> {
         timings.extend(draw_timings());
 
         let mut summary = self.summary();
+        summary.has_geometry = has_geometry;
         summary.painted_tiles = shipment.painted_tiles;
         summary.paint_commands = shipment.paint_commands;
         summary.timings_us = timings;
@@ -1786,5 +1788,29 @@ style=\"width:100px;height:40px\"></body>",
         drop(page);
 
         assert_eq!(build(None).first_render((0.0, 0.0), &known).0.summary.wake_in, None);
+    }
+
+    /// An input after a script hid every box lays the page out with nothing left to hit, and says
+    /// so.
+    #[test]
+    fn a_page_that_hid_every_box_answers_with_no_hit_regions() {
+        let (mut page, _) = page_waiting_for_an_image(
+            "<!DOCTYPE html><html id=h><body style='margin:0'><a href='/a' style='display:block;height:100px'>a</a></body>",
+        );
+        let known = HashSet::new();
+        page.first_render((0.0, 0.0), &known);
+        assert!(!page.hit_regions().is_empty());
+        assert!(
+            !page
+                .input((0.0, 0.0), &known, InputEvent::Blur)
+                .pass
+                .summary
+                .has_geometry
+        );
+        let html = page.doc().node_by_named_id("h").expect("#h");
+        script_sets(&mut page, html, "style", "visibility:hidden");
+        let out = page.input((0.0, 0.0), &known, InputEvent::Blur);
+        assert!(out.pass.summary.has_geometry);
+        assert!(page.hit_regions().is_empty());
     }
 }

@@ -2386,7 +2386,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                         &page,
                         exchange,
                     );
-                    let relaid = !page.hit_regions.is_empty();
+                    let relaid = page.summary.has_geometry;
                     if relaid {
                         self.remote_document_meta = Some((page.summary.title.clone(), page.summary.favicon.clone()));
                     }
@@ -4744,6 +4744,44 @@ mod tests {
             assert_eq!(polled(evicted), (true, true));
         }
 
+        /// A pass that laid the page out again replaces what there is to hit, also with nothing
+        /// (every box hidden).
+        #[test]
+        fn a_new_layout_replaces_the_links_of_the_last() {
+            use crate::fork_server::protocol::{HitCursor, HitRegion, InputEvent, TileWireAnchor};
+            let links_after = |what: RemotePass, has_geometry| {
+                let mut page = empty_page();
+                page.summary.has_geometry = has_geometry;
+                let mut ctx = answered(what, 0.0, page);
+                let mut first = empty_page();
+                first.hit_regions.push(HitRegion {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 100.0,
+                    height: 100.0,
+                    node_id: 7,
+                    anchor: TileWireAnchor::Scroll,
+                    link: Some("https://site.test/next".into()),
+                    image: None,
+                    cursor: HitCursor::Pointer,
+                    editable: false,
+                    link_referrer_policy: None,
+                });
+                ctx.adopt_remote_page(first, 1.0);
+                ctx.poll_remote_passes();
+                ctx.pipeline_cache.as_ref().map(|cache| cache.hit_regions.len())
+            };
+            let input = || RemotePass::Input(InputEvent::Blur, (0.0, 0.0));
+            for what in [input(), RemotePass::Wake] {
+                let kind = what.kind().event_kind();
+                assert_eq!(links_after(what, true), Some(0), "{kind}");
+            }
+            for what in [input(), RemotePass::Wake] {
+                let kind = what.kind().event_kind();
+                assert_eq!(links_after(what, false), Some(1), "{kind}, not laid out again");
+            }
+        }
+
         /// A page is woken at the time it asked for, not for what the page before it asked for,
         /// nor when it asked for nothing.
         #[test]
@@ -4923,6 +4961,7 @@ mod tests {
         /// on `what`, answered with a page `page_height` tall.
         fn shrinking(what: RemotePass, scroll_y: f64, page_height: f64) -> BrowsingContext<DefaultRenderConfig> {
             let mut page = empty_page();
+            page.summary.has_geometry = true;
             page.summary.page_height = page_height;
             if matches!(what, RemotePass::Input(..)) {
                 // An input pass that laid the page out again ships its hit regions.

@@ -537,6 +537,10 @@ pub struct PageSummary {
     /// [`ToRenderer::Wake`] then. `None` when no timer is set.
     #[serde(default)]
     pub wake_in: Option<u32>,
+    /// The pass laid the page out: its size, its targets and its hit regions are new, of which
+    /// there are none when every box is hidden. Without it the broker keeps what it has.
+    #[serde(default)]
+    pub has_geometry: bool,
 }
 
 /// An element a `#fragment` can scroll to, in layout order.
