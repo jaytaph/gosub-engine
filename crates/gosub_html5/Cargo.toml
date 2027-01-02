@@ -67,6 +67,11 @@ harness = false
 required-features = ["testing"]
 
 [[bench]]
+name = "tokenizer_memory"
+harness = false
+required-features = ["testing"]
+
+[[bench]]
 name = "tree_construction"
 harness = false
 required-features = ["testing"]
