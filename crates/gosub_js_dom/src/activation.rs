@@ -175,6 +175,11 @@ fn referrer_policy(doc: &dyn DomTree, id: NodeId) -> Option<String> {
     attribute(doc, id, "referrerpolicy")
 }
 
+/// Whether a click on `id` follows it: an `a` or `area` with an `href`.
+pub(crate) fn is_link(doc: &dyn DomTree, id: NodeId) -> bool {
+    matches!(kind(doc, id), Some(Kind::Link(_)))
+}
+
 /// What activation behavior `id` has, if any. A disabled input has none; a button always has
 /// one, if only one that does nothing.
 fn kind(doc: &dyn DomTree, id: NodeId) -> Option<Kind> {
