@@ -11,6 +11,7 @@
 //! through [`escape`].
 
 use crate::net::protocols::page::{self, escape, title_for};
+use crate::net::protocols::socket;
 use url::Url;
 
 pub(super) const STYLE: &str = "body{margin:0;padding:16px 24px;font-family:sans-serif;line-height:1.5;max-width:46em}\
@@ -19,6 +20,11 @@ pre{font-family:monospace;line-height:1.3;white-space:pre;overflow-x:auto}\
 blockquote{padding-left:12px;border-left:3px solid #999;font-style:italic}\
 .gap{height:1em}.u{color:#666}";
 
+/// Most bytes of markup a page's lines may add up to; the lines after that are dropped. The
+/// limit on the response does not do: a link of a few bytes is written out with the page's
+/// whole URL.
+const MAX_MARKUP_BYTES: usize = 2 * socket::MAX_RESPONSE_BYTES;
+
 /// The page for gemtext `text` at `url`, in `lang` when the server named one.
 pub fn page(url: &Url, text: &str, lang: Option<&str>) -> String {
     let mut body = String::with_capacity(text.len() * 2);
@@ -26,6 +32,14 @@ pub fn page(url: &Url, text: &str, lang: Option<&str>) -> String {
     let mut list = false;
     let mut pre = false;
     for line in text.lines() {
+        if body.len() >= MAX_MARKUP_BYTES {
+            // The host alone: the query can be what the user typed.
+            log::warn!(
+                "{}: page ends at {MAX_MARKUP_BYTES} bytes of markup; its remaining lines are dropped",
+                url.host_str().unwrap_or_default()
+            );
+            break;
+        }
         if pre {
             if line.starts_with("```") {
                 body.push_str("</pre>");
@@ -168,6 +182,21 @@ mod tests {
         let url = Url::parse("gemini://h.test/").unwrap();
         assert!(page(&url, "## sub\n# Main\n# Later", None).contains("<title>Main</title>"));
         assert!(page(&url, "text", None).contains("<title>h.test/</title>"));
+    }
+
+    #[test]
+    fn a_page_ends_at_its_markup_budget() {
+        let url = Url::parse(&format!("gemini://h.test/{}/", "a".repeat(1000))).unwrap();
+        let link = format!("<p><a href=\"{url}a\">a</a></p>");
+        let links = page(&url, &"=>a\n".repeat(50_000), None);
+        assert_eq!(links.matches(&link).count(), MAX_MARKUP_BYTES.div_ceil(link.len()));
+        assert!(links.ends_with("</a></p></body></html>"));
+
+        // A block still open at the last line is closed.
+        let text = format!("```\n{}", format!("{}\n", "&".repeat(1024)).repeat(2048));
+        let block = page(&url, &text, None);
+        assert!(block.len() < MAX_MARKUP_BYTES + 8192, "{}", block.len());
+        assert!(block.ends_with("&amp;\n</pre></body></html>"));
     }
 
     #[test]
