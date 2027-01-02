@@ -635,6 +635,11 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     /// is hidden (see [`crate::fork_server::pool`]): the page is then loaded again here.
     pub fn set_shown(&mut self, shown: bool) {
         #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        if shown {
+            // a script sent while the tab was hidden may have got it a renderer without the page
+            self.reload_lost_remote_page();
+        }
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
         if let Some(RemoteRenderer::Resident { pool, tab, .. }) = &self.remote_renderer {
             pool.set_shown(*tab, shown);
             if shown && self.remote_page_ready && !pool.has_renderer(*tab) {
@@ -1925,7 +1930,8 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     }
 
     /// A script found that the renderer no longer holds this tab's page: mark it for a
-    /// full render, which loads it there again. Call before sending the next script.
+    /// full render, which loads it there again. Call before sending the next script, and when
+    /// the tab is shown.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     pub fn reload_lost_remote_page(&mut self) {
         let lost_under = self.remote_page_lost.swap(0, std::sync::atomic::Ordering::AcqRel);

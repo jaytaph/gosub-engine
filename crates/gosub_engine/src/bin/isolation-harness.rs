@@ -6372,6 +6372,27 @@ fn engine_remote_hidden_tab<F: FontSystem + Default>() -> i32 {
                 return 1;
             }
             println!("the hidden tab's renderer went");
+            // A script sent meanwhile gets it a renderer without its page, which then does not
+            // count as having it.
+            if cfg!(feature = "js") {
+                let roomy = Setting::UInt(1 << 40);
+                if let Err(e) = engine.settings().set("renderer.process.memory_budget_bytes", roomy) {
+                    eprintln!("could not raise the limit: {e}");
+                    return 1;
+                }
+                let source = "1".to_owned();
+                let _ = tabs[0].send(TabCommand::ExecuteScript { source }).await;
+                let answer = next_engine_event(&mut events, deadline, "the script's answer", |e| {
+                    matches!(
+                        e,
+                        EngineEvent::ScriptResult { .. } | EngineEvent::JavaScriptError { .. }
+                    )
+                });
+                if !matches!(answer.await, Ok(EngineEvent::JavaScriptError { .. })) || pid(hidden).is_none() {
+                    eprintln!("the script did not find an empty renderer: {:?}", pool.snapshot());
+                    return 1;
+                }
+            }
             let mut firehose = gosub_engine::telemetry::subscribe();
             let _ = tabs[0].send(TabCommand::ResumeDrawing { fps: 30 }).await;
             if !until("the tab to have a renderer again", &|| pid(hidden).is_some()).await {
