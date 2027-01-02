@@ -6483,15 +6483,24 @@ fn engine_remote_hidden_tab<F: FontSystem + Default>() -> i32 {
                 println!("shown before a script's answer, its page was loaded too");
             }
 
-            // With no tab on screen nothing draws, and the limit still holds.
+            // With no tab on screen nothing draws, and the limit still holds: also for a renderer
+            // that is busy for a while after its tab was hidden.
+            let Some(release) = keep_busy() else {
+                eprintln!("could not keep the renderer busy");
+                return 1;
+            };
             let _ = tabs[0].send(TabCommand::SuspendDrawing).await;
             let _ = tabs[1].send(TabCommand::SuspendDrawing).await;
-            let tight = Setting::UInt(1);
-            if let Err(e) = engine.settings().set("renderer.process.memory_budget_bytes", tight) {
-                eprintln!("could not lower the limit: {e}");
+            if !limit(1) || !until("the idle renderer to go", &|| pid(shown).is_none()).await {
                 return 1;
             }
-            if !until("both renderers to go", &|| pool.snapshot().is_empty()).await {
+            tokio::time::sleep(std::time::Duration::from_millis(3000)).await;
+            if pid(hidden).is_none() {
+                eprintln!("a renderer in use went");
+                return 1;
+            }
+            drop(release);
+            if !until("the other renderer to go", &|| pool.snapshot().is_empty()).await {
                 return 1;
             }
             println!("with both tabs hidden, both renderers went");

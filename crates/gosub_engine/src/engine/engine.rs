@@ -586,7 +586,9 @@ impl<C: RenderConfiguration> GosubEngine<C> {
                                 limit => limit as u64,
                             }
                         });
-                        let _ = self.context.renderer_pool.set(Arc::new(pool));
+                        let pool = Arc::new(pool);
+                        pool.watch_memory();
+                        let _ = self.context.renderer_pool.set(pool);
                         let _ = self.context.renderer_process.set(server);
                     }
                 }
