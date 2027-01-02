@@ -1592,6 +1592,10 @@ impl<C: RenderConfiguration> DocumentState<C> {
             link_policy,
             cursor,
         } = hover;
+        // Also of the same element: a script may have changed the link under the pointer.
+        self.hover_cursor = cursor;
+        self.hover_link_url = link;
+        self.hover_link_policy = link_policy;
         // Common case: same element - skip the ancestor walk entirely.
         if new_leaf == self.hover_leaf {
             return false;
@@ -1645,9 +1649,6 @@ impl<C: RenderConfiguration> DocumentState<C> {
             }
             _ => false,
         };
-        self.hover_cursor = cursor;
-        self.hover_link_url = link;
-        self.hover_link_policy = link_policy;
 
         // Only trigger a style recalc + repaint when a hover-sensitive node entered or left
         // the hover chain. If neither the old nor new chain touches a :hover rule, skip it.

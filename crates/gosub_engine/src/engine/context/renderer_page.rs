@@ -1572,4 +1572,58 @@ style=\"width:100px;height:40px\"></body>",
         assert_eq!(build(None), 2.0, "the request's without an override");
         assert_eq!(build(Some(1.5)), 1.5);
     }
+
+    /// A script changes the link under a pointer that does not move: a click follows it as it is
+    /// now.
+    #[test]
+    fn a_click_follows_the_link_a_script_changed_under_the_pointer() {
+        let (mut page, _) = page_at(
+            "<body style='margin:0'><a id=a href='/old' style='display:block;height:100px'>link</a></body>",
+            1.0,
+        );
+        let known = HashSet::new();
+        page.render(Some((0.0, 0.0)), &known);
+        let (x, y) = (5.0, 5.0);
+        let (leaf, _) = input::hit_at(page.state.active_layer_list().map(|l| &**l), (0.0, 0.0), x, y);
+        page.hover(leaf.map(Into::into));
+        let link = page.doc().node_by_named_id("a").expect("#a");
+        script_sets(&mut page, link, "href", "/new");
+        let down = page.input(
+            (0.0, 0.0),
+            &known,
+            InputEvent::PointerDown {
+                x,
+                y,
+                button: MouseButton::Left,
+            },
+        );
+        let up = page.input(
+            (0.0, 0.0),
+            &known,
+            InputEvent::PointerUp {
+                x,
+                y,
+                button: MouseButton::Left,
+            },
+        );
+        let followed = down.effects.iter().chain(&up.effects).find_map(|effect| match effect {
+            Effect::Navigate { url, .. } => Some(url.as_str()),
+            _ => None,
+        });
+        assert!(followed.is_some_and(|url| url.ends_with("/new")), "{followed:?}");
+    }
+
+    /// Set an attribute the way the page's scripts do.
+    fn script_sets(page: &mut Page, node: NodeId, name: &str, value: &str) {
+        page.state.lend_to_scripts(&mut |lent| {
+            let Some(gosub_interface::script::LentDocument::Mut(doc)) = lent.document else {
+                panic!("no document to change");
+            };
+            let doc = doc.downcast_mut::<crate::html::EngineDocument<DefaultRenderConfig>>();
+            let doc = doc.expect("the page's document");
+            doc.set_attribute(node, name, value);
+            doc.note_write();
+        });
+    }
+
 }
