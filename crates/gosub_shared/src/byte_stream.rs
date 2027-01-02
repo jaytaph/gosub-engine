@@ -11,14 +11,93 @@ pub const CHAR_CR: char = '\u{000D}';
 pub enum Encoding {
     /// Unknown encoding. Won't read anything from the stream until the encoding is set.
     Unknown,
-    /// Stream is of single-byte Latin-1 / ISO-8859-1 chars (0-255)
-    Latin1,
-    /// Stream is of UTF-8 characters
+    /// UTF-8
     UTF8,
-    /// Stream consists of 16-bit UTF characters (Little Endian)
+    /// UTF-16 Little Endian
     UTF16LE,
-    /// Stream consists of 16-bit UTF characters (Big Endian)
+    /// UTF-16 Big Endian
     UTF16BE,
+    /// Any other encoding of the Encoding Standard: windows-1252, Shift_JIS, ...
+    Legacy(&'static encoding_rs::Encoding),
+}
+
+impl Encoding {
+    pub const WINDOWS_1252: Self = Self::Legacy(encoding_rs::WINDOWS_1252);
+
+    /// The encoding a label names ("get an encoding", Encoding Standard 4.2). `latin1` and
+    /// `us-ascii` are labels of windows-1252.
+    #[must_use]
+    pub fn for_label(label: &str) -> Option<Self> {
+        encoding_rs::Encoding::for_label(label.as_bytes()).map(Self::from)
+    }
+
+    /// `self` as a `<meta>` declares it. The bytes of the tag were read as ASCII, so UTF-16
+    /// cannot be true and means UTF-8; x-user-defined means windows-1252 (WHATWG HTML 13.2.3.2
+    /// and 13.2.3.4).
+    #[must_use]
+    pub fn declared_in_markup(self) -> Self {
+        match self {
+            Self::UTF16LE | Self::UTF16BE => Self::UTF8,
+            Self::Legacy(e) if e == encoding_rs::X_USER_DEFINED => Self::WINDOWS_1252,
+            e => e,
+        }
+    }
+
+    /// The name of the encoding in the Encoding Standard.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::UTF8 => encoding_rs::UTF_8.name(),
+            Self::UTF16LE => encoding_rs::UTF_16LE.name(),
+            Self::UTF16BE => encoding_rs::UTF_16BE.name(),
+            Self::Legacy(e) => e.name(),
+        }
+    }
+
+    /// The encoding named by a byte order mark at the start of `bytes`, if any.
+    #[must_use]
+    pub fn from_bom(bytes: &[u8]) -> Option<Self> {
+        encoding_rs::Encoding::for_bom(bytes).map(|(e, _)| Self::from(e))
+    }
+
+    /// The most likely encoding of `bytes`, which declare none. UTF-8 when they are valid
+    /// UTF-8, windows-1252 when they are all ASCII.
+    #[must_use]
+    pub fn guess(bytes: &[u8]) -> Self {
+        // The detector gets a window that starts where the text stops being ASCII: what is
+        // before it tells nothing.
+        const WINDOW: usize = 64 * 1024;
+        let Some(start) = bytes.iter().position(|b| !b.is_ascii()) else {
+            return Self::WINDOWS_1252;
+        };
+        let bytes = &bytes[start..];
+        match std::str::from_utf8(bytes) {
+            Ok(_) => return Self::UTF8,
+            // Cut off inside the last character, as a truncated document is.
+            Err(e) if e.error_len().is_none() && e.valid_up_to() > 0 => return Self::UTF8,
+            Err(_) => {}
+        }
+
+        let window = &bytes[..bytes.len().min(WINDOW)];
+        let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
+        detector.feed(window, window.len() == bytes.len());
+        Self::from(detector.guess(None, chardetng::Utf8Detection::Deny))
+    }
+}
+
+impl From<&'static encoding_rs::Encoding> for Encoding {
+    fn from(e: &'static encoding_rs::Encoding) -> Self {
+        if e == encoding_rs::UTF_8 {
+            Self::UTF8
+        } else if e == encoding_rs::UTF_16LE {
+            Self::UTF16LE
+        } else if e == encoding_rs::UTF_16BE {
+            Self::UTF16BE
+        } else {
+            Self::Legacy(e)
+        }
+    }
 }
 
 /// How sure the stream is of its encoding (WHATWG HTML 13.2.3.1). Only a tentative
@@ -153,6 +232,11 @@ pub struct ByteStream {
     closed: bool,
     /// Current encoding
     encoding: Encoding,
+    /// The decoder of an `Encoding::Legacy` stream, which keeps an incomplete sequence at the
+    /// end of the data until more arrives
+    decoder: Option<Box<encoding_rs::Decoder>>,
+    /// A CR a legacy decoder gave as the last character so far, whose follower is unknown
+    held_cr: bool,
     /// Confidence in `encoding`; gates `change_encoding`
     confidence: Confidence,
     /// Configuration for the stream
@@ -385,6 +469,8 @@ impl ByteStream {
             col_cache: std::cell::Cell::new((0, 1)),
             closed: false,
             encoding,
+            decoder: None,
+            held_cr: false,
             confidence: Confidence::Tentative,
         }
     }
@@ -561,6 +647,8 @@ impl ByteStream {
         self.text.clear();
         self.text_pos = 0;
         self.raw_processed = 0;
+        self.decoder = None;
+        self.held_cr = false;
         self.line_starts.clear();
         self.line_starts.push(0);
         self.last_line_idx.set(0);
@@ -579,7 +667,7 @@ impl ByteStream {
                 self.raw_processed = self.raw.len();
             }
             Encoding::UTF8 => self.transcode_utf8(),
-            Encoding::Latin1 => self.transcode_latin1(),
+            Encoding::Legacy(encoding) => self.transcode_legacy(encoding),
             Encoding::UTF16LE => self.transcode_utf16(u16::from_le_bytes),
             Encoding::UTF16BE => self.transcode_utf16(u16::from_be_bytes),
         }
@@ -729,48 +817,56 @@ impl ByteStream {
         end - start
     }
 
-    /// Transcode pending Latin-1 input: every byte is one character; bytes above 0x7F
-    /// map to the same Unicode code point (or '?' with `replace_high_ascii`).
-    fn transcode_latin1(&mut self) {
-        let cr_merge = self.config.cr_lf_as_one;
-        let cr_replace = self.config.replace_cr_as_lf;
-        let normalize_cr = cr_merge || cr_replace;
+    /// Transcode pending input in a legacy encoding. Characters above U+007F become '?' with
+    /// `replace_high_ascii`.
+    fn transcode_legacy(&mut self, encoding: &'static encoding_rs::Encoding) {
+        const CHUNK: usize = 16 * 1024;
+        let normalize_cr = self.config.cr_lf_as_one || self.config.replace_cr_as_lf;
+        let last = self.closed;
+        let mut decoder = self
+            .decoder
+            .take()
+            .unwrap_or_else(|| Box::new(encoding.new_decoder_without_bom_handling()));
 
-        let mut pos = self.raw_processed;
-        while pos < self.raw.len() {
-            let b = self.raw[pos];
-            if b == b'\r' && normalize_cr {
-                let next_is_lf = if pos + 1 < self.raw.len() {
-                    self.raw[pos + 1] == b'\n'
-                } else if self.closed {
-                    false
-                } else {
-                    break; // follower unknown; leave the CR for the next append
-                };
-                if next_is_lf {
-                    if cr_merge {
-                        self.push_byte(b'\n');
-                    } else {
-                        self.push_byte(b'\r');
-                        self.push_byte(b'\n');
-                    }
-                    pos += 2;
-                } else {
-                    self.push_byte(if cr_replace { b'\n' } else { b'\r' });
-                    pos += 1;
-                }
-            } else if b < 0x80 {
-                self.push_byte(b);
-                pos += 1;
-            } else if self.config.replace_high_ascii {
-                self.push_byte(b'?');
-                pos += 1;
+        // The first byte is for a CR held back from the previous chunk.
+        let mut out = vec![0u8; CHUNK + 1];
+        loop {
+            let (result, read, written, _) =
+                decoder.decode_to_utf8(&self.raw[self.raw_processed..], &mut out[1..], last);
+            self.raw_processed += read;
+            let done = result == encoding_rs::CoderResult::InputEmpty;
+
+            let start = if self.held_cr {
+                out[0] = b'\r';
+                0
             } else {
-                self.push_char(b as char);
-                pos += 1;
+                1
+            };
+            let mut end = 1 + written;
+            self.held_cr = normalize_cr && !(done && last) && end > start && out[end - 1] == b'\r';
+            if self.held_cr {
+                end -= 1;
+            }
+
+            if self.config.replace_high_ascii {
+                let replaced: Vec<u8> = out[start..end]
+                    .iter()
+                    .filter(|&&b| !is_continuation(b))
+                    .map(|&b| if b.is_ascii() { b } else { b'?' })
+                    .collect();
+                self.emit_utf8_run(&replaced, 0, replaced.len(), RunEnd::Char);
+            } else {
+                self.emit_utf8_run(&out, start, end, RunEnd::Char);
+            }
+
+            if done {
+                break;
             }
         }
-        self.raw_processed = pos;
+        // A decoder that was told the input ends cannot be used again.
+        if !last {
+            self.decoder = Some(decoder);
+        }
     }
 
     /// Transcode pending UTF-16 input (endianness given by `conv`). Lone surrogates
@@ -886,47 +982,13 @@ impl ByteStream {
     /// An encoding found this way is certain (WHATWG HTML 13.2.3.1 BOM sniffing).
     #[must_use]
     pub fn detect_bom(&self) -> Option<Encoding> {
-        let buf = self.source();
-        if buf.starts_with(b"\xEF\xBB\xBF") {
-            Some(Encoding::UTF8)
-        } else if buf.starts_with(b"\xFF\xFE") {
-            Some(Encoding::UTF16LE)
-        } else if buf.starts_with(b"\xFE\xFF") {
-            Some(Encoding::UTF16BE)
-        } else {
-            None
-        }
+        Encoding::from_bom(self.source())
     }
 
-    /// Detect the given encoding from stream analysis
+    /// Detect the encoding of the source: a byte order mark, else a guess from its bytes.
+    #[must_use]
     pub fn detect_encoding(&self) -> Encoding {
-        // Check for BOM
-        if let Some(encoding) = self.detect_bom() {
-            return encoding;
-        }
-
-        let mut buf = self.source();
-
-        // Cap the buffer size we will check to max 64KB
-        const MAX_BUF_SIZE: usize = 64 * 1024;
-        let mut complete = true;
-        if buf.len() > MAX_BUF_SIZE {
-            buf = &buf[..MAX_BUF_SIZE];
-            complete = false;
-        }
-
-        let mut encoding_detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
-        encoding_detector.feed(buf, complete);
-
-        let encoding = encoding_detector.guess(None, chardetng::Utf8Detection::Allow);
-        if encoding == encoding_rs::UTF_16BE {
-            Encoding::UTF16BE
-        } else if encoding == encoding_rs::UTF_16LE {
-            Encoding::UTF16LE
-        } else {
-            // Default to UTF-8 for all other detected encodings (including ASCII-compatible ones)
-            Encoding::UTF8
-        }
+        self.detect_bom().unwrap_or_else(|| Encoding::guess(self.source()))
     }
 
     /// Current encoding
@@ -957,21 +1019,17 @@ impl ByteStream {
         }
 
         // 1. A UTF-16 encoding is never changed by the document itself.
-        // 2. A UTF-16 new encoding becomes UTF-8.
-        // 3. x-user-defined is not supported by `Encoding`, so there is nothing to map.
+        // 2./3. UTF-16 becomes UTF-8, x-user-defined becomes windows-1252.
         // 4. The same encoding only makes the confidence certain.
-        let e = match e {
-            Encoding::UTF16LE | Encoding::UTF16BE => Encoding::UTF8,
-            e => e,
-        };
+        let e = e.declared_in_markup();
         if matches!(self.encoding, Encoding::UTF16LE | Encoding::UTF16BE) || self.encoding == e {
             self.confidence = Confidence::Certain;
             return false;
         }
 
-        // 5./6. Re-decode with the new encoding and make the confidence certain. The
-        // spec restarts the parse when the bytes so far decode differently; that is not
-        // supported yet, so the input is re-decoded in place instead.
+        // 5. Re-decode with the new encoding and make the confidence certain. This is a
+        // change on the fly, right when the bytes so far read the same in both encodings.
+        // 6. Otherwise the parse has to restart, which is up to the caller.
         self.set_encoding(e);
         self.confidence = Confidence::Certain;
         true
@@ -1221,7 +1279,7 @@ mod test {
     fn set_encoding_after_a_character_above_the_bmp() {
         let mut stream = ByteStream::from_str("\u{1f600}abc", Encoding::UTF8);
         stream.next();
-        stream.set_encoding(Encoding::Latin1);
+        stream.set_encoding(Encoding::WINDOWS_1252);
         // One character in, which is now the first byte of the emoji
         assert_eq!(stream.location().column, 2);
     }
@@ -1320,7 +1378,7 @@ mod test {
     #[test]
     fn from_str_can_still_be_decoded_again() {
         let mut stream = ByteStream::from_str("a\u{e9}b", Encoding::UTF8);
-        stream.set_encoding(Encoding::Latin1);
+        stream.set_encoding(Encoding::WINDOWS_1252);
         assert_eq!(stream.read_and_next(), Ch('a'));
         assert_eq!(stream.read_and_next(), Ch('\u{c3}'));
         assert_eq!(stream.read_and_next(), Ch('\u{a9}'));
@@ -1331,7 +1389,7 @@ mod test {
     fn from_str_can_still_be_appended_to() {
         let mut stream = ByteStream::from_str("ab", Encoding::UTF8);
         stream.append_str("c");
-        stream.set_encoding(Encoding::Latin1);
+        stream.set_encoding(Encoding::WINDOWS_1252);
         assert_eq!(stream.read_and_next(), Ch('a'));
         assert_eq!(stream.read_and_next(), Ch('b'));
         assert_eq!(stream.read_and_next(), Ch('c'));
@@ -1384,7 +1442,7 @@ mod test {
     fn test_latin1_high_bytes() {
         // Without replace_high_ascii: bytes 0xE9 (é) and 0xFC (ü) pass through as char
         let mut stream = ByteStream::new(
-            Encoding::Latin1,
+            Encoding::WINDOWS_1252,
             Some(Config {
                 cr_lf_as_one: false,
                 replace_cr_as_lf: false,
@@ -1400,7 +1458,7 @@ mod test {
     #[test]
     fn test_latin1_replace_high_ascii() {
         let mut stream = ByteStream::new(
-            Encoding::Latin1,
+            Encoding::WINDOWS_1252,
             Some(Config {
                 cr_lf_as_one: false,
                 replace_cr_as_lf: false,
@@ -1459,7 +1517,7 @@ mod test {
         assert!(stream.exhausted());
         assert!(!stream.eof());
 
-        stream.read_from_str("foo", Some(Encoding::Latin1));
+        stream.read_from_str("foo", Some(Encoding::WINDOWS_1252));
         stream.close();
         assert!(!stream.eof());
 
@@ -1474,7 +1532,7 @@ mod test {
         assert!(stream.eof());
 
         stream.reset_stream();
-        stream.set_encoding(Encoding::Latin1);
+        stream.set_encoding(Encoding::WINDOWS_1252);
         assert_eq!(stream.read_and_next(), Ch('f'));
         assert_eq!(stream.read_and_next(), Ch('?'));
         assert_eq!(stream.read_and_next(), Ch('?'));
@@ -1686,7 +1744,7 @@ mod test {
         stream.read_from_str("a👽b", Some(Encoding::UTF8));
         stream.close();
 
-        stream.set_encoding(Encoding::Latin1);
+        stream.set_encoding(Encoding::WINDOWS_1252);
         stream.seek_bytes(3);
         assert_eq!(stream.read_and_next(), Ch('?'));
         assert_eq!(stream.read_and_next(), Ch('?'));
@@ -1875,6 +1933,70 @@ mod test {
         assert_eq!(stream.location().offset, 2);
     }
 
+    // ── Legacy encodings ─────────────────────────────────────────────────────
+
+    /// Reads the rest of the stream.
+    fn rest(stream: &mut ByteStream) -> String {
+        std::iter::from_fn(|| match stream.read_and_next() {
+            Ch(c) => Some(c),
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// The decoder hands over its text in chunks; where they end does not show. The offsets put
+    /// each byte of a character and of a CRLF on the end of a chunk.
+    #[test]
+    fn legacy_text_does_not_depend_on_the_chunks() {
+        for ascii in 16 * 1024 - 8..16 * 1024 + 2 {
+            let mut bytes = vec![b'x'; ascii];
+            bytes.extend_from_slice(b"\x93\xfa\r\n\x96\x7b\r\n\n\r");
+            let mut stream = ByteStream::new(Encoding::Legacy(encoding_rs::SHIFT_JIS), None);
+            stream.read_from_bytes(&bytes).unwrap();
+            let text = rest(&mut stream);
+            assert_eq!(&text[ascii..], "\u{65E5}\n\u{672C}\n\n\r", "{ascii} bytes before");
+            assert_eq!(stream.location().line, 4);
+        }
+    }
+
+    #[test]
+    fn legacy_input_in_parts() {
+        let mut stream = ByteStream::new(Encoding::WINDOWS_1252, None);
+        stream.append_str("a\r");
+        assert_eq!(rest(&mut stream), "a");
+        stream.append_str("\nb\r");
+        assert_eq!(rest(&mut stream), "\nb");
+        stream.append_str("c\r");
+        assert_eq!(rest(&mut stream), "\rc");
+        stream.close();
+        stream.close();
+        assert_eq!(rest(&mut stream), "\r");
+    }
+
+    /// An incomplete character waits for its second byte, or for the end.
+    #[test]
+    fn legacy_character_in_parts() {
+        let mut stream = ByteStream::new(Encoding::Legacy(encoding_rs::GBK), None);
+        // U+4E81 is E4 BA 81: one character of GBK and the first byte of another
+        stream.append_str("\u{4E81}");
+        assert_eq!(rest(&mut stream).chars().count(), 1);
+        stream.append_str("@");
+        assert_eq!(rest(&mut stream).chars().count(), 1);
+        stream.close();
+        assert!(stream.eof());
+    }
+
+    #[test]
+    fn labels() {
+        for label in ["latin1", "iso-8859-1", "us-ascii", "cp1252", " Windows-1252\n"] {
+            assert_eq!(Encoding::for_label(label), Some(Encoding::WINDOWS_1252), "{label}");
+        }
+        assert_eq!(Encoding::for_label("utf8"), Some(Encoding::UTF8));
+        assert_eq!(Encoding::for_label("utf-16"), Some(Encoding::UTF16LE));
+        assert_eq!(Encoding::for_label("sjis").map(Encoding::name), Some("Shift_JIS"));
+        assert_eq!(Encoding::for_label("nope"), None);
+    }
+
     // ── encoding confidence (WHATWG HTML 13.2.3.4) ──────────────────────────
 
     #[test]
@@ -1883,14 +2005,14 @@ mod test {
         stream.read_from_bytes("aé".as_bytes()).unwrap();
         assert_eq!(stream.confidence(), Confidence::Tentative);
 
-        assert!(stream.change_encoding(Encoding::Latin1));
-        assert_eq!(stream.encoding(), Encoding::Latin1);
+        assert!(stream.change_encoding(Encoding::WINDOWS_1252));
+        assert_eq!(stream.encoding(), Encoding::WINDOWS_1252);
         assert_eq!(stream.confidence(), Confidence::Certain);
 
         // Every later declaration is ignored: no re-decode, encoding unchanged.
         assert!(!stream.change_encoding(Encoding::UTF8));
-        assert!(!stream.change_encoding(Encoding::Latin1));
-        assert_eq!(stream.encoding(), Encoding::Latin1);
+        assert!(!stream.change_encoding(Encoding::WINDOWS_1252));
+        assert_eq!(stream.encoding(), Encoding::WINDOWS_1252);
         assert_eq!(stream.read_and_next(), Ch('a'));
         assert_eq!(stream.read_and_next(), Ch('\u{00C3}'));
         assert_eq!(stream.read_and_next(), Ch('\u{00A9}'));
@@ -1906,7 +2028,7 @@ mod test {
         assert_eq!(stream.confidence(), Confidence::Certain);
         assert_eq!(stream.tell_bytes(), 1);
 
-        assert!(!stream.change_encoding(Encoding::Latin1));
+        assert!(!stream.change_encoding(Encoding::WINDOWS_1252));
         assert_eq!(stream.encoding(), Encoding::UTF8);
     }
 
@@ -1916,12 +2038,12 @@ mod test {
         stream.read_from_bytes(b"\xEF\xBB\xBFabc").unwrap();
         assert_eq!(stream.detect_bom(), Some(Encoding::UTF8));
         stream.set_confidence(Confidence::Certain);
-        assert!(!stream.change_encoding(Encoding::Latin1));
+        assert!(!stream.change_encoding(Encoding::WINDOWS_1252));
         assert_eq!(stream.encoding(), Encoding::UTF8);
 
         let mut stream = ByteStream::from_str("abc", Encoding::UTF8);
         assert_eq!(stream.confidence(), Confidence::Irrelevant);
-        assert!(!stream.change_encoding(Encoding::Latin1));
+        assert!(!stream.change_encoding(Encoding::WINDOWS_1252));
         assert_eq!(stream.encoding(), Encoding::UTF8);
     }
 
@@ -1934,7 +2056,7 @@ mod test {
         stream.read_from_bytes(b"abc").unwrap();
         assert_eq!(stream.confidence(), Confidence::Tentative);
 
-        assert!(stream.change_encoding(Encoding::Latin1));
+        assert!(stream.change_encoding(Encoding::WINDOWS_1252));
         assert_eq!(stream.confidence(), Confidence::Certain);
         stream.read_from_file(&b"abc"[..]).unwrap();
         assert_eq!(stream.confidence(), Confidence::Tentative);
@@ -1945,11 +2067,11 @@ mod test {
     fn change_encoding_keeps_utf16_and_maps_utf16_to_utf8() {
         let mut stream = ByteStream::new(Encoding::UTF16LE, None);
         stream.read_from_bytes(b"a\x00").unwrap();
-        assert!(!stream.change_encoding(Encoding::Latin1));
+        assert!(!stream.change_encoding(Encoding::WINDOWS_1252));
         assert_eq!(stream.encoding(), Encoding::UTF16LE);
         assert_eq!(stream.confidence(), Confidence::Certain);
 
-        let mut stream = ByteStream::new(Encoding::Latin1, None);
+        let mut stream = ByteStream::new(Encoding::WINDOWS_1252, None);
         stream.read_from_bytes(b"abc").unwrap();
         assert!(stream.change_encoding(Encoding::UTF16BE));
         assert_eq!(stream.encoding(), Encoding::UTF8);

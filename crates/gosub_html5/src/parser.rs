@@ -9,6 +9,7 @@ use std::io::Write;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::encoding::encoding_from_content;
 use crate::node::{HTML_NAMESPACE, MATHML_NAMESPACE, SVG_NAMESPACE};
 use crate::parser::errors::ErrorLogger;
 use crate::parser::helper::{is_html_integration_point, is_mathml_text_integration_point};
@@ -16,7 +17,6 @@ use crate::parser::open_elements::OpenElements;
 use crate::tokenizer::state::State;
 use crate::tokenizer::token::{SourceMark, Token};
 use crate::tokenizer::{ParserData, Tokenizer};
-use cow_utils::CowUtils;
 use gosub_interface::config::HasDocument;
 use gosub_interface::document::{Document, DocumentType};
 use gosub_interface::node::{ShadowRootInit, ShadowRootMode, SlotAssignmentMode};
@@ -220,6 +220,8 @@ pub struct Html5Parser<'tokens, C: HasDocument> {
     ignore_lf: bool,
     /// When true, the parser is finished and should not consume more tokens (there aren't any)
     parser_finished: bool,
+    /// Finish at the first `<meta>` that settles the encoding
+    stop_at_encoding: bool,
     /// Context node id for fragment parsing
     context_node_id: Option<NodeId>,
     /// The document's "allow declarative shadow roots" flag. True when parsing a document, so
@@ -277,51 +279,20 @@ fn location_after(location: Location, text: &str) -> Location {
     location
 }
 
-/// Extracts the encoding declared by a `<meta charset="...">` or
-/// `<meta http-equiv="Content-Type" content="...; charset=...">` token.
-/// Returns `None` when no valid/supported encoding is found.
+/// The encoding a `<meta>` declares, in its `charset` or as `http-equiv=Content-Type` with a
+/// charset in `content` (WHATWG HTML 13.2.6.4.4).
 fn meta_charset_encoding(token: &Token) -> Option<Encoding> {
     let Token::StartTag { attributes, .. } = token else {
         return None;
     };
 
-    if let Some(charset) = attributes.get("charset") {
-        return charset_label_to_encoding(charset.trim());
+    if let Some(encoding) = attributes.get("charset").and_then(Encoding::for_label) {
+        return Some(encoding);
     }
-
-    // http-equiv="Content-Type" with a content attribute
-    if let Some(http_equiv) = attributes.get("http-equiv") {
-        if http_equiv.eq_ignore_ascii_case("content-type") {
-            if let Some(content) = attributes.get("content") {
-                let charset = content.split(';').find_map(|part| {
-                    let part = part.trim();
-                    let (k, v) = part.split_once('=')?;
-                    if !k.trim().eq_ignore_ascii_case("charset") {
-                        return None;
-                    }
-                    Some(v.trim())
-                })?;
-                return charset_label_to_encoding(charset);
-            }
-        }
-    }
-
-    None
-}
-
-/// Maps a charset label string to our `Encoding` enum.
-/// Per WHATWG spec section 13.2.3.5, a UTF-16 label from a meta element must be
-/// treated as UTF-8 (a truly UTF-16 document would have a BOM detected earlier).
-fn charset_label_to_encoding(label: &str) -> Option<Encoding> {
-    match label.cow_to_ascii_lowercase().as_ref() {
-        "utf-8" | "utf8" | "unicode-1-1-utf-8" => Some(Encoding::UTF8),
-        "us-ascii" | "ascii" | "ansi_x3.4-1968" | "iso-ir-6" | "iso646-us" | "latin1" | "iso-8859-1" => {
-            Some(Encoding::Latin1)
-        }
-        // UTF-16 from meta -> treat as UTF-8 per spec
-        "utf-16" | "utf-16le" | "utf-16be" => Some(Encoding::UTF8),
-        _ => None,
-    }
+    attributes
+        .get("http-equiv")
+        .filter(|value| value.eq_ignore_ascii_case("content-type"))?;
+    encoding_from_content(attributes.get("content")?)
 }
 
 impl<'a, C: HasDocument> Html5Parser<'a, C> {
@@ -373,6 +344,7 @@ impl<'a, C: HasDocument> Html5Parser<'a, C> {
             insertion_point: None,
             ignore_lf: false,
             parser_finished: false,
+            stop_at_encoding: false,
             context_node_id: None,
             allow_declarative_shadow_roots: true,
         }
@@ -422,6 +394,7 @@ impl<'a, C: HasDocument> Html5Parser<'a, C> {
             insertion_point: None,
             ignore_lf: false,
             parser_finished: false,
+            stop_at_encoding: false,
             context_node_id: None,
             allow_declarative_shadow_roots: true,
         }
@@ -461,6 +434,17 @@ impl<'a, C: HasDocument> Html5Parser<'a, C> {
         parser.document.shrink_to_fit();
 
         ret
+    }
+
+    /// Parses `stream` into the throwaway `document` up to the first `<meta>` that declares an
+    /// encoding, which `stream` has afterwards. Runs no scripts.
+    pub(crate) fn parse_until_encoding(stream: &mut ByteStream, document: &mut C::Document, scripting_enabled: bool) {
+        let error_logger = Rc::new(RefCell::new(ErrorLogger::new()));
+        let tokenizer = Tokenizer::new(stream, None, error_logger.clone());
+        let mut parser = Html5Parser::<C>::init(tokenizer, document, error_logger, None);
+        parser.enabled_scripting(scripting_enabled);
+        parser.stop_at_encoding = true;
+        let _ = parser.do_parse();
     }
 
     /// Internal parser function that does the actual parsing
@@ -1710,11 +1694,11 @@ mod test {
             "<meta charset=iso-8859-1><meta charset=utf-8><p>é</p>".as_bytes(),
             false,
         );
-        assert_eq!(stream.encoding(), Encoding::Latin1);
+        assert_eq!(stream.encoding(), Encoding::WINDOWS_1252);
         assert_eq!(stream.confidence(), Confidence::Certain);
         assert!(
             tree.contains("\u{00C3}\u{00A9}"),
-            "expected latin-1 decoding, got {tree}"
+            "expected windows-1252 decoding, got {tree}"
         );
     }
 

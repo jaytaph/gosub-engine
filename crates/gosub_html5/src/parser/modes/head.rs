@@ -69,6 +69,7 @@ impl<C: HasDocument> Html5Parser<'_, C> {
                 // so later declarations are ignored (WHATWG HTML 13.2.3.4).
                 if let Some(enc) = encoding {
                     self.tokenizer.stream.change_encoding(enc);
+                    self.parser_finished |= self.stop_at_encoding;
                 }
             }
             Token::StartTag { name, .. } if name == "title" => {

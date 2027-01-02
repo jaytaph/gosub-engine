@@ -50,6 +50,7 @@ The crate vendors the WHATWG **html5lib-tests** suite (`tests/data/html5lib-test
 
 -   **tree-construction**: `testing/tree_construction/` parses the `.dat` fixture format (input / expected errors / expected tree), runs the full parser, serializes the resulting DOM with `TreeOutputGenerator`, and diffs it line-by-line against the expected tree. Script-on/script-off variants are honoured.
 -   **tokenizer**: `testing/tokenizer.rs` drives the tokenizer against the JSON token fixtures, including tests that must start in a specific tokenizer state.
+-   **encoding**: `encoding_tests.rs` runs the byte fixtures through `encoding::document_encoding`, which picks the encoding of a document (byte order mark, prescan, guess), and then the parser. `encoding/scripted` is left out, as it needs `document.write`.
 
 The `testing` module is explicitly allowed to panic/unwrap (see `lib.rs`) — it is test infrastructure, where failing loudly on a malformed fixture is the right behaviour.
 

@@ -6,6 +6,7 @@ use gosub_interface::config::HasDocument;
 use gosub_shared::byte_stream::{ByteStream, Encoding};
 
 pub mod document;
+pub mod encoding;
 pub mod memory;
 pub mod node;
 pub mod parser;

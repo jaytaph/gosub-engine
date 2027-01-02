@@ -13,7 +13,7 @@ use gosub_interface::script::{
     DocumentReadiness, DomEvent, Lent, ModuleScript, ScriptError, ScriptErrorKind, ScriptHost, ScriptOrigin,
     ScriptTerminator, ScriptValue,
 };
-use gosub_shared::byte_stream::{ByteStream, Confidence, Encoding};
+use gosub_shared::byte_stream::{ByteStream, Encoding};
 use gosub_sonar::ReferrerPolicy;
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -363,36 +363,38 @@ where
         }
     }
 
-    // Lossy UTF-8 for the fast resource-discovery regex scan; the parse below
-    // decodes properly.
-    let html_lossy = String::from_utf8_lossy(&buf);
+    // A BOM, a `<meta charset>` or a guess from the bytes. It may take a parse to find, so it
+    // goes to the blocking pool as the parse below does.
+    let scripting_enabled = cfg.scripting_enabled;
+    let detect = move || {
+        let (encoding, confidence) = gosub_html5::encoding::document_encoding::<C>(&buf, scripting_enabled);
+        Ok((buf, encoding, confidence))
+    };
+    #[cfg(target_arch = "wasm32")]
+    let (buf, encoding, confidence) = detect()?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let (buf, encoding, confidence) = parse_blocking(detect).await?;
+    // For the fast resource-discovery regex scan and the captured source; the parse below
+    // decodes the bytes itself.
+    let html_text = decode_source(&buf, encoding);
 
     // Fire sub-resource callbacks using the fast regex-based scanner so that
     // image/CSS/script fetches are submitted before the full parse completes.
-    let policies = ReferrerPolicies::scan(cfg.referrer_policy, &html_lossy);
+    let policies = ReferrerPolicies::scan(cfg.referrer_policy, &html_text);
     let referrer_policy = policies.last();
     if let Some(settled) = &cfg.settled_referrer_policy {
         let _ = settled.set(referrer_policy);
     }
-    for hint in discover_resources(&html_lossy, &base_url, &policies) {
+    for hint in discover_resources(&html_text, &base_url, &policies) {
         on_discover(hint);
     }
 
-    // Detect encoding from the raw bytes (BOM check + chardetng), then build a
-    // properly-decoded stream.  We cannot call set_encoding() on an Unknown-
-    // encoded stream because tell_bytes() returns buffer.len() when chars is
-    // empty, which would advance the position to EOF.
-    let encoding = {
-        let mut tmp = ByteStream::new(Encoding::Unknown, None);
-        tmp.read_from_bytes(&buf)?;
-        tmp.detect_encoding()
-    };
     // Decoded the way the parse below decodes, so the renderer process re-parses
-    // the same text this process would have: a UTF-16 page read as lossy UTF-8
-    // would be nothing but replacement characters.
+    // the same text this process would have.
     let source = cfg
         .capture_source
-        .then(|| std::sync::Arc::<str>::from(decode_source(&buf, &encoding)));
+        .then(|| std::sync::Arc::<str>::from(html_text.as_ref()));
+    drop(html_text);
     // The parse below is synchronous, and because the parser fetches external stylesheets
     // inline it can sit still for as long as a server cares to stay silent. Run on a
     // runtime worker, that starves every task the worker owns -- and always at least one:
@@ -407,7 +409,6 @@ where
     // samples the parser's own blocking fetches produce.
     let timing_scope = cfg.timing_scope;
     let stylesheets = cfg.stylesheets.clone();
-    let scripting_enabled = cfg.scripting_enabled;
     let scripts = cfg.scripts.clone();
     let script_sources = cfg.script_sources.clone();
     let page_fetch = cfg.page_fetch.clone();
@@ -418,11 +419,8 @@ where
 
         let mut stream = ByteStream::new(encoding, None);
         stream.read_from_bytes(&buf)?;
-        // A BOM settles the encoding; a chardetng guess stays tentative, so a
-        // `<meta charset>` may still change it once.
-        if stream.detect_bom().is_some() {
-            stream.set_confidence(Confidence::Certain);
-        }
+        // While it is tentative, a `<meta charset>` may still change it once.
+        stream.set_confidence(confidence);
         let mut doc = DocumentBuilderImpl::new_document::<C>(Some(base_url));
         let options = gosub_html5::parser::Html5ParserOptions {
             stylesheets,
@@ -630,9 +628,8 @@ pub(crate) fn policy_token(value: &str) -> Option<ReferrerPolicy> {
     ReferrerPolicy::parse_token(value)
 }
 
-/// The document's text as the parser reads it: UTF-16 when the detection said so,
-/// UTF-8 otherwise (the only other encoding the parser decodes), minus a BOM.
-fn decode_source(bytes: &[u8], encoding: &Encoding) -> String {
+/// The document's text as the parser reads it in `encoding`, minus a BOM.
+fn decode_source(bytes: &[u8], encoding: Encoding) -> std::borrow::Cow<'_, str> {
     let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| -> String {
         let bytes = bytes
             .strip_prefix(&[0xFF, 0xFE])
@@ -643,9 +640,12 @@ fn decode_source(bytes: &[u8], encoding: &Encoding) -> String {
         String::from_utf16_lossy(&units)
     };
     match encoding {
-        Encoding::UTF16LE => utf16(bytes, u16::from_le_bytes),
-        Encoding::UTF16BE => utf16(bytes, u16::from_be_bytes),
-        _ => String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)).into_owned(),
+        Encoding::UTF16LE => utf16(bytes, u16::from_le_bytes).into(),
+        Encoding::UTF16BE => utf16(bytes, u16::from_be_bytes).into(),
+        Encoding::Legacy(encoding) => encoding.decode_without_bom_handling(bytes).0,
+        Encoding::UTF8 | Encoding::Unknown => {
+            String::from_utf8_lossy(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes))
+        }
     }
 }
 
@@ -899,9 +899,60 @@ mod tests {
         let mut utf8 = b"\xEF\xBB\xBF".to_vec();
         utf8.extend_from_slice(text.as_bytes());
 
-        assert_eq!(decode_source(&le, &Encoding::UTF16LE), text);
-        assert_eq!(decode_source(&be, &Encoding::UTF16BE), text);
-        assert_eq!(decode_source(&utf8, &Encoding::UTF8), text);
+        assert_eq!(decode_source(&le, Encoding::UTF16LE), text);
+        assert_eq!(decode_source(&be, Encoding::UTF16BE), text);
+        assert_eq!(decode_source(&utf8, Encoding::UTF8), text);
+        assert_eq!(decode_source(b"<p>h\xe9llo</p>", Encoding::WINDOWS_1252), text);
+    }
+
+    /// The document, the captured source and the preloaded resources of a page in a legacy
+    /// encoding all read the same text, wherever the page declares the encoding.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_page_in_a_legacy_encoding() {
+        let padding = "x".repeat(5000);
+        let pages: [(&str, Vec<u8>); 3] = [
+            (
+                "declared",
+                b"<meta charset=windows-1252><p>\x80</p><img src='\xe9.png'>".to_vec(),
+            ),
+            ("undeclared", b"<p>\x80</p><img src='\xe9.png'>".to_vec()),
+            (
+                "declared late",
+                [
+                    b"<title>\x80</title><!--",
+                    padding.as_bytes(),
+                    b"--><meta charset=windows-1252><p>\x80</p><img src='\xe9.png'>",
+                ]
+                .concat(),
+            ),
+        ];
+        for (name, bytes) in pages {
+            let mut images = Vec::new();
+            let (doc, source, _) = parse_main_document_stream::<DefaultRenderConfig, _, _>(
+                Url::parse("https://example.com/").unwrap(),
+                StreamReader::new(stream::iter(vec![Ok::<Bytes, io::Error>(Bytes::from(bytes))])),
+                CancellationToken::new(),
+                HtmlParseConfig {
+                    capture_source: true,
+                    ..HtmlParseConfig::default()
+                },
+                |hint| images.push(hint.url.to_string()),
+            )
+            .await
+            .unwrap();
+
+            let tree = format!("{doc}");
+            assert!(
+                tree.contains('\u{20AC}') && !tree.contains('\u{FFFD}'),
+                "{name}: {tree}"
+            );
+            let source = source.unwrap();
+            assert!(
+                source.contains('\u{20AC}') && !source.contains('\u{FFFD}'),
+                "{name}: {source}"
+            );
+            assert_eq!(images, ["https://example.com/%C3%A9.png"], "{name}");
+        }
     }
 
     #[test]
