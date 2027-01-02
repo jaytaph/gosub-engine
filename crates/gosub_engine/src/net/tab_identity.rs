@@ -17,9 +17,8 @@ use url::Url;
 const KEPT_NAVIGATIONS: usize = 8;
 
 /// How many of a tab's request references keep the document their loads are
-/// for: the shown page's, a loading one's, a renderer's brokered loaders, and a source fetch's
-/// while it runs.
-const KEPT_DOCUMENTS: usize = 32;
+/// for: one per navigation that was answered, and a source fetch's while it runs.
+pub(super) const KEPT_DOCUMENTS: usize = 32;
 
 /// The per-tab facts the I/O side needs to complete a request on its own.
 #[derive(Clone, Debug)]
@@ -73,8 +72,10 @@ impl TabIdentity {
     /// its hops) rather than a load of the document it produced, and if so
     /// who started it. True from the start of a network navigation until its
     /// response is recorded, which drops its entry here before the document
-    /// can ask for anything (see [`TabIdentityRegistry::record_navigation`]);
-    /// a document loaded without the network never had an entry.
+    /// can ask for anything (see [`TabIdentityRegistry::record_navigation`]),
+    /// or, for a response the engine made itself (`file:`, `data:`) and does
+    /// not record, until its document's first load is noted; a document no
+    /// request was made for never had an entry.
     fn navigating(&self, navigation: NavigationId) -> Option<Option<&Url>> {
         self.initiators
             .iter()
@@ -161,9 +162,22 @@ impl TabIdentity {
             .map(|(_, document)| document)
     }
 
+    /// Whether the tab still knows the document `reference`'s loads are for.
+    /// The record of them is bounded, and without it [`Self::cookie_document`]
+    /// would take a page left long ago for the one shown now. Only a navigation
+    /// can be forgotten: it has a record from its response on, or from its
+    /// document's first load when no request was made for it.
+    pub(crate) fn remembers(&self, reference: RequestReference) -> bool {
+        match reference {
+            RequestReference::Navigation(id) => self.navigating(id).is_some() || self.document_of(reference).is_some(),
+            _ => true,
+        }
+    }
+
     /// The address space of the document a request with `reference` was made
-    /// for. A navigation's own subresources name it; anything else the tab asks
-    /// for (a renderer's loads, a favicon, a download) is for the document it
+    /// for. A document's loads name its navigation, a renderer's too, so one
+    /// that comes after the tab has moved on keeps its own document's. Anything
+    /// else the tab asks for (a favicon, a download) is for the document it
     /// shows. Public unless a response was recorded in a more private space: no
     /// record, no exemption from the private-network policy.
     pub fn document_space(&self, reference: Option<RequestReference>) -> AddressSpace {
@@ -261,18 +275,30 @@ impl TabIdentityRegistry {
 
     /// Record the document a load under `reference` was made for, as the
     /// engine stamped it, before the load is sent: the fetcher's cookie hook
-    /// sees only the reference.
+    /// sees only the reference. Under a navigation's reference this also ends
+    /// the navigation: not for a request that is still one of its hops.
     pub fn note_document(&self, tab_id: TabId, reference: RequestReference, document: Url) {
         let Some(mut entry) = self.tabs.get_mut(&tab_id) else {
             return;
         };
+        // A document that loads something has arrived: its navigation is over.
+        entry
+            .initiators
+            .retain(|(n, _)| RequestReference::Navigation(*n) != reference);
         if entry.document_of(reference) == Some(&document) {
             return;
         }
         entry.documents.retain(|(r, _)| *r != reference);
         entry.documents.push_back((reference, document));
+        // Not the shown page's, which a run of navigations that never commit would push out.
+        let shown = entry.committed.map(RequestReference::Navigation);
         while entry.documents.len() > KEPT_DOCUMENTS {
-            entry.documents.pop_front();
+            match entry.documents.iter().position(|(r, _)| Some(*r) != shown) {
+                Some(oldest) => {
+                    entry.documents.remove(oldest);
+                }
+                None => break,
+            }
         }
     }
 
@@ -681,6 +707,62 @@ mod tests {
         assert_eq!(
             context(&reg, tab, reference, "https://start.test/pixel.png", http::Method::GET),
             SameSiteContext::CrossSite
+        );
+    }
+
+    /// The response of a `file:` or `data:` navigation is not recorded. Its document's loads are
+    /// subrequests all the same, not hops of the navigation the user made.
+    #[test]
+    fn the_loads_of_an_unrecorded_navigation_are_subrequests() {
+        for page in ["file:///page.html", "data:text/html,hi"] {
+            let (reg, tab, nav) = navigating_to(page, None);
+            let reference = RequestReference::Navigation(nav);
+            reg.note_document(tab, reference, Url::parse(page).unwrap());
+            assert_eq!(
+                context(&reg, tab, reference, "https://bank.test/img.png", http::Method::GET),
+                SameSiteContext::CrossSite,
+                "{page}"
+            );
+        }
+    }
+
+    /// A page's document drops out of the record once enough newer ones are in it. It is then
+    /// forgotten, not taken for the page the tab shows.
+    #[test]
+    fn a_page_left_long_ago_is_not_remembered() {
+        let (reg, tab, nav) = navigating_to("https://evil.test/", None);
+        let left = RequestReference::Navigation(nav);
+        let remembered = || reg.get(tab).unwrap().remembers(left);
+        assert!(remembered(), "while it navigates");
+        reg.note_document(tab, left, Url::parse("https://evil.test/").unwrap());
+        for _ in 0..KEPT_DOCUMENTS {
+            assert!(remembered());
+            let next = RequestReference::Navigation(NavigationId::new());
+            reg.note_document(tab, next, Url::parse("https://other.test/").unwrap());
+        }
+        assert!(!remembered());
+    }
+
+    /// The page the tab shows stays known however many navigations end without replacing it
+    /// (a `204`, a download): a load of it that is redirected then still gets its cookies.
+    #[test]
+    fn the_shown_pages_document_is_kept() {
+        let (reg, tab, nav) = navigating_to("https://bank.test/", None);
+        let shown = RequestReference::Navigation(nav);
+        reg.note_document(tab, shown, Url::parse("https://bank.test/").unwrap());
+        reg.commit_navigation(tab, nav);
+        for _ in 0..2 * KEPT_DOCUMENTS {
+            let next = RequestReference::Navigation(NavigationId::new());
+            reg.note_document(tab, next, Url::parse("https://bank.test/none").unwrap());
+        }
+        // A navigation to another site is under way.
+        reg.set_top_level(tab, Url::parse("https://other.test/").unwrap());
+        let identity = reg.get(tab).unwrap();
+        assert!(identity.remembers(shown));
+        assert_eq!(identity.documents.len(), KEPT_DOCUMENTS);
+        assert_eq!(
+            context(&reg, tab, shown, "https://bank.test/a.png", http::Method::GET),
+            SameSiteContext::SameSite
         );
     }
 

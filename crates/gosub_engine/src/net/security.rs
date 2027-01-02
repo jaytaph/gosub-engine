@@ -492,7 +492,7 @@ pub(crate) enum Role {
     /// The document request of a navigation.
     Document(NavigationId),
     /// Anything a document loads: the navigation it was loaded under, or `None` for loads
-    /// that name only the tab's page (a renderer's, the brokered loader's), which
+    /// that name only the tab's page (the brokered loader's, bound to no document), which
     /// [`SecurityRecorder::wrap`] pins to the page shown when the request starts.
     Subresource(Option<NavigationId>),
 }
@@ -530,7 +530,7 @@ impl SecurityRecorder {
         let Some(slot) = SECURITY.get(tab_id) else {
             return inner;
         };
-        // A brokered load registers the navigation its render pass was for. One that did not
+        // A brokered load names the navigation its render pass was for. One that does not
         // (a loader bound to no committed page) is for the page shown now, pinned to it so a
         // load still running at the next commit stays out of the new page.
         let role = match role {
@@ -1053,7 +1053,7 @@ mod tests {
         SECURITY.remove(tab_id);
     }
 
-    /// A renderer's load names only the tab's page; one still running when the next page
+    /// A brokered load can name only the tab's page; one still running when the next page
     /// commits belongs to the page it was made for.
     #[test]
     fn a_brokered_load_finishing_after_the_next_commit_stays_with_its_page() {

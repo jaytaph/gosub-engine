@@ -7928,7 +7928,7 @@ mod tests {
         }
         assert!(started, "the navigation away never reached the cookie site");
 
-        // The old page's late load, as its loader stamps it.
+        // The old page's late load, under a reference that names no navigation.
         let reference = RequestReference::Document(u64::MAX - 0x5a5e);
         zone.context.request_reference_map.write().insert(reference, tab.tab_id);
         let req = FetchRequest::builder(
