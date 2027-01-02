@@ -198,6 +198,14 @@ pub enum ToRenderer {
         scroll_y: f64,
         known_tiles: Vec<u64>,
     },
+    /// The time the page asked for ([`PageSummary::wake_in`]) has come: run the timers of its
+    /// scripts that are due, and answer like `Input`; of the effects only `Focus` is taken.
+    Wake {
+        tab: String,
+        scroll_x: f64,
+        scroll_y: f64,
+        known_tiles: Vec<u64>,
+    },
     /// Die without replying, the way a crashing renderer would. For tests
     /// of the broker's recovery; a renderer that obeys it was going to be
     /// trusted with nothing anyway.
@@ -525,6 +533,10 @@ pub struct PageSummary {
     /// the page again ([`ToRenderer::MediaLanded`]).
     #[serde(default)]
     pub stale: bool,
+    /// In how many milliseconds a timer of the page's scripts is due: the broker is to send
+    /// [`ToRenderer::Wake`] then. `None` when no timer is set.
+    #[serde(default)]
+    pub wake_in: Option<u32>,
 }
 
 /// An element a `#fragment` can scroll to, in layout order.

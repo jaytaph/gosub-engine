@@ -6,7 +6,7 @@ With `js`, `gosub_engine` runs a page's scripts in V8: during the parse inline, 
 inserts, for as long as the document lives (see [Scripts in a tab](#scripts-in-a-tab) and
 [After the parse](#after-the-parse)). `TabCommand::ExecuteScript` runs in the page's global
 scope and answers with `ScriptResult` or `JavaScriptError`. A page that lives in a renderer
-process runs its parse's scripts, its listeners and `ExecuteScript`, but no timers and no
+process runs its parse's scripts, its timers, its listeners and `ExecuteScript`, but sends no
 requests yet (see
 [In a renderer process](#in-a-renderer-process)). Without `js` the engine links no JavaScript crate
 and no V8; a document still gets its thread (`gosub_script_thread`).
@@ -235,7 +235,12 @@ and passed on as data.
 
 Differences from a page parsed in the broker:
 
-- No timer or animation frame fires there. `load` does not wait for images, none being
+- The renderer does not wake by itself. Every answer says when the next timer is due
+  (`PageSummary::wake_in`) and the broker sends `ToRenderer::Wake` then, in turn with the
+  user's input and no more than once a frame; once a second while the tab is not drawn. So a
+  timer of less than that comes later than in-process. When the renderer ends while it runs
+  timers, the page is loaded again without them.
+- `load` does not wait for images, none being
   fetched for scripts. An inserted script with a `src` and an `img` are not fetched, the
   page's requests are not sent, it has no storage, and what its scripts ask of the tab
   (`location`, `history`) is only logged.
@@ -304,7 +309,7 @@ call that lends the document to change, and claims it.
 ## Not there yet
 
 - A page in a renderer process, which is where a web page goes with process isolation on
-  (the default on Linux), has no timers, requests, storage or navigation by script (see
+  (the default on Linux), has no requests, storage or navigation by script (see
   [In a renderer process](#in-a-renderer-process)).
 - Some properties of elements. The common ones that reflect an attribute are there
   (`gosub_js_dom/src/reflect.rs` has the table); setting one that is not makes a plain JS

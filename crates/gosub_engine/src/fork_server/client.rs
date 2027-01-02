@@ -648,6 +648,7 @@ fn bound_summary(summary: &mut crate::fork_server::protocol::PageSummary) {
     for (name, _) in summary.timings_us.iter_mut() {
         bound_text(name, MAX_TIMING_NAME);
     }
+    // `wake_in` needs no bound: any value is a time, and the broker keeps its own pace.
 }
 
 /// [`MAX_HIT_REGIONS`](crate::fork_server::protocol::MAX_HIT_REGIONS) and
@@ -788,6 +789,8 @@ pub struct ScriptAnswer {
     pub reports: Vec<crate::fork_server::protocol::ScriptReport>,
     /// It changed the page, which the renderer has not drawn since.
     pub page_changed: bool,
+    /// See [`crate::fork_server::protocol::PageSummary::wake_in`].
+    pub wake_in: Option<u32>,
 }
 
 /// Why a script did not run: the renderer does not hold the tab's page (it replaced one
@@ -818,6 +821,23 @@ pub struct RenderedPage {
     pub effects: Vec<Effect>,
     /// What the page's scripts reported during the exchange, in order.
     pub scripts: Vec<crate::fork_server::protocol::ScriptReport>,
+}
+
+impl RenderedPage {
+    /// What a renderer without the page answers, for a tab that has no renderer.
+    pub(crate) fn no_page() -> Self {
+        Self {
+            summary: crate::fork_server::protocol::PageSummary {
+                no_page: true,
+                ..Default::default()
+            },
+            tiles: Vec::new(),
+            hit_regions: Vec::new(),
+            evicted: Vec::new(),
+            effects: Vec::new(),
+            scripts: Vec::new(),
+        }
+    }
 }
 
 /// A tile of a rendered page: either pixels that just crossed, or pixels the
@@ -1575,6 +1595,7 @@ impl ResidentRenderer {
         Ok(ScriptAnswer {
             reports: page.scripts,
             page_changed: page.summary.stale,
+            wake_in: page.summary.wake_in,
         })
     }
 
@@ -1651,6 +1672,24 @@ impl ResidentRenderer {
         known_tiles: &TileMemory,
     ) -> anyhow::Result<RenderedPage> {
         self.send(&ToRenderer::MediaLanded {
+            tab: tab.to_string(),
+            scroll_x,
+            scroll_y,
+            known_tiles: known_tiles.hashes(),
+        })?;
+        self.exchange(loader, known_tiles)
+    }
+
+    /// A timer of `tab`'s retained page is due: collect the tiles its scripts changed, as for
+    /// [`Self::input`].
+    pub fn wake(
+        &mut self,
+        tab: &str,
+        (scroll_x, scroll_y): (f64, f64),
+        loader: &dyn RenderResources,
+        known_tiles: &TileMemory,
+    ) -> anyhow::Result<RenderedPage> {
+        self.send(&ToRenderer::Wake {
             tab: tab.to_string(),
             scroll_x,
             scroll_y,
@@ -1808,7 +1847,9 @@ mod tests {
             rendered(),
         ]);
 
-        let ScriptAnswer { reports, page_changed } = renderer
+        let ScriptAnswer {
+            reports, page_changed, ..
+        } = renderer
             .execute_script("tab", "1", 1000, &NoResources)
             .expect("an answer");
         far.join().expect("the far end");
@@ -1876,6 +1917,7 @@ mod tests {
         let (mut renderer, far) = renderer_answering(vec![FromRenderer::Rendered {
             summary: PageSummary {
                 stale: true,
+                wake_in: Some(40),
                 ..Default::default()
             },
             hit_regions: Vec::new(),
@@ -1886,6 +1928,7 @@ mod tests {
             .expect("an answer");
         far.join().expect("the far end");
         assert!(answer.page_changed);
+        assert_eq!(answer.wake_in, Some(40));
     }
 
     /// A renderer that reports without end is one the broker gives up on.

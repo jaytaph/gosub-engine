@@ -5268,6 +5268,8 @@ fn engine_remote_listeners<F: FontSystem + Default>() -> i32 {
                     document.body.appendChild(script);
                 };
                 insert();
+                var parsed = 'waits';
+                setTimeout(function () { parsed = 'ran'; }, 0);
             </script></body>"#
             .to_vec();
         let Ok(port) = serve_routes(vec![("/", "text/html", page, std::time::Duration::ZERO)]) else {
@@ -5460,6 +5462,120 @@ fn engine_remote_listeners<F: FontSystem + Default>() -> i32 {
             }
 
             println!("a click, two keys and the scripts worked on the page in its renderer");
+
+            macro_rules! titled {
+                ($title:expr) => {
+                    let titled = next_engine_event(
+                        &mut events,
+                        deadline,
+                        $title,
+                        |e| matches!(e, EngineEvent::TitleChanged { title, .. } if title == $title),
+                    );
+                    if let Err(e) = titled.await {
+                        eprintln!("{e}");
+                        return 1;
+                    }
+                };
+            }
+            // Timers: one the parse set, then ones that change the page.
+            answered!("parsed", "ran");
+            // without the field, for the heights below
+            answered!("document.querySelector('textarea').remove(); 1", 1.0);
+            answered!(
+                "setTimeout(function () { tall(5000); document.title = 'by a timer'; }, 20); 1",
+                1.0
+            );
+            drawn_at!(5000.0, "a timer");
+            titled!("by a timer");
+            answered!("requestAnimationFrame(function () { console.log('a frame'); }); 1", 1.0);
+            said!("a frame");
+
+            // one that is always due leaves room for the user, and the user for it
+            answered!(
+                "var n = 0, every = setInterval(function () { if (++n === 20) console.log('twenty'); }, 0); 1",
+                1.0
+            );
+            said!("twenty");
+            let _ = tab.send(key("c", true)).await;
+            said!("down c");
+            answered!("clearInterval(every); n > 20", true);
+
+            // a row of keys does not hold a timer up until the last of them
+            answered!("setTimeout(function () { console.log('between'); }, 100); 1", 1.0);
+            for _ in 0..30 {
+                let _ = tab.send(key("k", true)).await;
+            }
+            let (mut keys, mut before) = (0, None);
+            while keys < 30 || before.is_none() {
+                match next_console_line(&mut console, deadline, "the keys and the timer").await {
+                    Ok(line) if line == "down k" => keys += 1,
+                    Ok(line) if line == "between" => before = Some(keys),
+                    other => {
+                        eprintln!("{other:?} among the keys");
+                        return 1;
+                    }
+                }
+            }
+            if before == Some(30) {
+                eprintln!("the timer waited for all the keys");
+                return 1;
+            }
+
+            // one that never ends is ended, and the next ones run
+            answered!(
+                "setTimeout(function () { for (;;) {} }, 0); setTimeout(function () { console.log('after'); }, 50); 1",
+                1.0
+            );
+            said!("after");
+
+            // also while the tab is hidden
+            let _ = tab.send(TabCommand::SuspendDrawing).await;
+            answered!(
+                "setTimeout(function () { document.title = 'hidden too'; console.log('hidden'); }, 10); 1",
+                1.0
+            );
+            said!("hidden");
+            titled!("hidden too");
+            // but it gets no renderer for it once its own was let go of
+            let Some(pool) = engine.renderer_pool() else {
+                eprintln!("the renderer pool did not start");
+                return 1;
+            };
+            answered!("setTimeout(function () {}, 100); tall(5500); 1", 1.0);
+            pool.release(tab.tab_id);
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            if pool.has_renderer(tab.tab_id) {
+                eprintln!("a hidden tab was given a renderer to run a timer in");
+                return 1;
+            }
+            let _ = tab.send(TabCommand::ResumeDrawing { fps: 30 }).await;
+            drawn_at!(1000.0, "the tab was shown again");
+
+            // A renderer that ends in a timer: the page comes back, and its timers do not run, or
+            // they could end the next one as well.
+            answered!(
+                "tall(6000); setTimeout(function spin() { setTimeout(spin, 0); for (;;) {} }, 500); 1",
+                1.0
+            );
+            drawn_at!(6000.0, "a script before the last timer");
+            // from then on there is always one running: each is stopped after a second
+            tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            for renderer in pool.snapshot() {
+                let pid = renderer.pid.to_string();
+                if !std::process::Command::new("kill")
+                    .args(["-KILL", &pid])
+                    .status()
+                    .is_ok_and(|s| s.success())
+                {
+                    eprintln!("could not end the renderer");
+                    return 1;
+                }
+            }
+            drawn_at!(1000.0, "the renderer ended");
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            answered!("parsed", "waits");
+
+            println!("its timers ran, in turn with the user, and ended with its renderer");
             engine.close_zone(zone).await;
             let _ = engine.shutdown().await;
             0

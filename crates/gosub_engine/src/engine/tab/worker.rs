@@ -56,6 +56,10 @@ const MAX_FAVICON_BYTES: usize = 512 * 1024;
 /// fingers stop.
 const PINCH_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
 
+/// How often a page in a renderer is looked at while its tab is not drawn: its timers run no more
+/// often than that.
+const HIDDEN_TICK: Duration = Duration::from_secs(1);
+
 /// The most entries one document holds in the tab's history (Chrome and Firefox keep 50 a
 /// tab). A `pushState` past it drops the document's oldest entry, as Chrome drops the tab's,
 /// so a page cannot grow the history, and the snapshot every change sends, without end. The
@@ -846,6 +850,8 @@ impl<C: RenderConfiguration> TabWorker<C> {
         let preferences = PreferenceWatch::new(self.zone_context.config_store.clone());
         // what changed since the context read them
         self.context.follow_preferences();
+        let mut hidden_ticks = tokio::time::interval(HIDDEN_TICK);
+        hidden_ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
             self.follow_clamped_scroll();
@@ -881,6 +887,11 @@ impl<C: RenderConfiguration> TabWorker<C> {
                         self.state = TabState::Failed(format!("Tab {:?} tick error: {}", self.tab_id, e));
                         self.runtime.dirty = true;
                     }
+                }
+
+                // The timers of a page in a renderer that is not drawn
+                _ = hidden_ticks.tick(), if !self.runtime.drawing_enabled && self.remote_page_ticks() => {
+                    self.take_remote_passes();
                 }
 
                 // In-flight load completion - uses a persistent receiver so it is not
@@ -2820,6 +2831,34 @@ impl<C: RenderConfiguration> TabWorker<C> {
         }
     }
 
+    /// Take in what came back from this tab's renderer, and act on what its page asked for.
+    fn take_remote_passes(&mut self) {
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        {
+            if self.context.poll_remote_passes() {
+                self.runtime.dirty = true;
+            }
+            // Before the effects: an invalid control is placed at the offset the frame shows.
+            self.follow_clamped_scroll();
+            self.apply_input_effects();
+            self.publish_remote_script_reports();
+            // also for a tab that is not drawn
+            self.apply_remote_document_meta();
+        }
+    }
+
+    /// Whether the renderer of this tab's page has to be looked at while the tab is not drawn.
+    fn remote_page_ticks(&self) -> bool {
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        {
+            self.context.remote_page_ticks()
+        }
+        #[cfg(not(all(feature = "process-isolation", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
     /// Whether the renderer of this tab's page runs its scripts.
     fn remote_runs_scripts(&self) -> bool {
         #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -4438,14 +4477,8 @@ impl<C: RenderConfiguration> TabWorker<C> {
             if let Some(pool) = self.zone_context.engine_context.renderer_pool.get() {
                 pool.sweep_dead();
             }
-            if self.context.poll_remote_passes() {
-                self.runtime.dirty = true;
-            }
-            // Before the effects: an invalid control is placed at the offset the frame shows.
-            self.follow_clamped_scroll();
-            self.apply_input_effects();
-            self.publish_remote_script_reports();
         }
+        self.take_remote_passes();
         // A zoom that has held still is drawn again, sharp at its scale.
         if self.pinch_at.is_some_and(|at| at.elapsed() >= PINCH_SETTLE) {
             self.pinch_at = None;

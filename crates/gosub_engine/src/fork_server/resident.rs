@@ -223,6 +223,26 @@ pub fn serve<C: RenderConfiguration>(
                 });
                 answer(&link, &reports, pass, regions, effects);
             }
+            ToRenderer::Wake {
+                tab,
+                scroll_x,
+                scroll_y,
+                known_tiles,
+            } => {
+                // Bounded like input, the timers by their own limit on top of it.
+                arm_input_deadline(&deadlines);
+                let known: HashSet<u64> = known_tiles.into_iter().collect();
+                let (pass, regions, effects) = page_of(&mut shown, &tab).map_or_else(no_page, |page| {
+                    let out = page.wake((scroll_x, scroll_y), &known);
+                    let regions = if out.relayouted {
+                        page.hit_regions().to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    (out.pass, regions, out.effects)
+                });
+                answer(&link, &reports, pass, regions, effects);
+            }
             ToRenderer::ExecuteScript {
                 tab,
                 source,
@@ -236,6 +256,7 @@ pub fn serve<C: RenderConfiguration>(
                     reports.lock().answer(result);
                     pass.summary = PageSummary {
                         stale: page.is_stale(),
+                        wake_in: page.wake_in(),
                         ..PageSummary::default()
                     };
                 }

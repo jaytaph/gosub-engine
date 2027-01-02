@@ -361,6 +361,26 @@ impl<C: RenderConfiguration> RendererPage<C> {
         self.finish_input("media", Vec::new())
     }
 
+    /// Run the timers of the page's scripts that are due, and draw what they changed.
+    pub fn wake(&mut self, scroll: (f64, f64), known_tiles: &HashSet<u64>) -> InputPass {
+        self.shipper.begin(known_tiles);
+        install_media_environment(self.state.media_environment());
+        self.scroll_to(scroll);
+        let Self { state, scripts, .. } = self;
+        scripts.run_timers(&mut |run| {
+            state.lend_to_scripts(run);
+        });
+        self.draw(RenderKind::List);
+        self.finish_input("wake", Vec::new())
+    }
+
+    /// When the page wants [`Self::wake`] ([`PageSummary::wake_in`]). Rounded up: woken before
+    /// its time a timer does not run.
+    pub fn wake_in(&self) -> Option<u32> {
+        let wait = self.scripts.next_timer()?;
+        Some(u32::try_from(wait.as_micros().div_ceil(1000)).unwrap_or(u32::MAX))
+    }
+
     /// Run `source` as a script of the page for at most `limit`. What it changes is not drawn:
     /// see [`Self::is_stale`].
     pub fn execute_script(&mut self, source: &str, limit: Duration) -> Result<serde_json::Value, ScriptError> {
@@ -538,6 +558,7 @@ impl<C: RenderConfiguration> RendererPage<C> {
                 targets.iter().take(MAX_FRAGMENT_TARGETS).cloned().collect()
             }),
             stale: self.stale,
+            wake_in: self.wake_in(),
             ..PageSummary::default()
         }
     }
@@ -1670,5 +1691,100 @@ style=\"width:100px;height:40px\"></body>",
                 .any(|tile| matches!(tile, RenderedTile::Unchanged { opacity, .. } if *opacity == 0.75)),
             "a tile of the element, by its hash"
         );
+    }
+
+    /// A script host with a timer that, once due, makes `#a` 2000px high.
+    struct TimerHost(Arc<Mutex<Option<Duration>>>);
+
+    impl gosub_interface::script::ScriptHost for TimerHost {
+        fn execute_with(
+            &mut self,
+            _source: &str,
+            _origin: &gosub_interface::script::ScriptOrigin,
+            _lent: gosub_interface::script::Lent<'_>,
+        ) -> Result<gosub_interface::script::ScriptValue, ScriptError> {
+            Ok(gosub_interface::script::ScriptValue::Null)
+        }
+
+        fn microtask_checkpoint_with(&mut self, _lent: gosub_interface::script::Lent<'_>) -> Result<(), ScriptError> {
+            Ok(())
+        }
+
+        fn terminator(&self) -> gosub_interface::script::ScriptTerminator {
+            gosub_interface::script::ScriptTerminator::noop()
+        }
+
+        fn next_timer(&mut self) -> Option<Duration> {
+            *self.0.lock()
+        }
+
+        fn run_timers_with(&mut self, lent: gosub_interface::script::Lent<'_>) -> Result<(), ScriptError> {
+            *self.0.lock() = None;
+            if let Some(gosub_interface::script::LentDocument::Mut(doc)) = lent.document {
+                let doc = doc.downcast_mut::<crate::html::EngineDocument<DefaultRenderConfig>>();
+                let doc = doc.expect("the page's document");
+                let node = doc.node_by_named_id("a").expect("#a");
+                doc.set_attribute(node, "style", "height:2000px");
+                doc.note_write();
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct NoSources;
+
+    impl ScriptSource for NoSources {
+        fn fetch_blocking(&self, _url: &str) -> Option<gosub_interface::script::FetchedScript> {
+            None
+        }
+    }
+
+    /// The page says when its next timer is due, not too early, and a wake draws what it changed.
+    #[test]
+    fn a_wake_runs_the_due_timers_and_draws_what_they_changed() {
+        let known = HashSet::new();
+        let build = |scripts| {
+            Page::build(
+                PageRequest {
+                    html:
+                        "<!DOCTYPE html><body style='margin:0'><div id=a style='height:100px'></div><script>1</script>",
+                    page_url: "https://example.test/",
+                    viewport_width: 800.0,
+                    viewport_height: 600.0,
+                    known_tiles: &known,
+                    hovered_node: None,
+                    dpr: 1.0,
+                    media: MediaPrefs::default(),
+                },
+                Arc::new(Mutex::new(Fonts::default())),
+                Arc::new(MediaStore::new()),
+                Arc::new(NoResourceLoader),
+                true,
+                scripts,
+            )
+        };
+        let due = Arc::new(Mutex::new(Some(Duration::from_micros(1500))));
+        let host = Arc::clone(&due);
+        let mut page = build(Some(PageScripts {
+            host: Box::new(move || Ok(Box::new(TimerHost(host)) as Box<dyn gosub_interface::script::ScriptHost>)),
+            limit: Duration::from_secs(1),
+            origin: Arc::default(),
+            alarm: Box::new(NoAlarm),
+            on_error: Arc::new(|_| {}),
+            sources: Arc::new(NoSources),
+        }));
+        let first = page.first_render((0.0, 0.0), &known).0;
+        assert_eq!(first.summary.wake_in, Some(2));
+        assert!(!page.wake((0.0, 0.0), &known).relayouted, "nothing is due yet");
+
+        *due.lock() = Some(Duration::ZERO);
+        assert_eq!(page.wake_in(), Some(0));
+        let out = page.wake((0.0, 0.0), &known);
+        assert!(out.relayouted);
+        assert_eq!((out.pass.summary.page_height, out.pass.summary.wake_in), (2000.0, None));
+        drop(page);
+
+        assert_eq!(build(None).first_render((0.0, 0.0), &known).0.summary.wake_in, None);
     }
 }

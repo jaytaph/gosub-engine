@@ -450,6 +450,13 @@ script time limit, and all of it together stays within 30 s. The renderer keeps 
 one that replaced another and does not hold the page answers input with `no_page`, and
 the broker renders it afresh, unfocused.
 
+A page's timers come from the broker too: an answer says in how many milliseconds the next one
+is due (`wake_in`), and the broker sends `Wake` then. A renderer that asks for it all the time
+gets one exchange per frame, under the deadlines of input. Of what the answer asks for only the
+focus is taken: no user is behind it. A hidden tab is woken once a second. No pass over a page
+starts a renderer, which would not hold the page: a tab whose renderer went renders afresh when
+it is shown.
+
 Measured on the workstation (`engine-remote-latency`, Cairo tiles in both
 modes): a keystroke reaches the frame in about 4.6 ms in-process and 8 ms out
 of process, the difference being the round trip and the renderer's paint of

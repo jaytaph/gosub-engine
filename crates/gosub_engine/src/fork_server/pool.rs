@@ -227,6 +227,26 @@ impl RendererPool {
         Ok(renderer)
     }
 
+    /// The renderer `tab` has for `site`, for a pass over the page in it: one started for the
+    /// pass would not hold the page. `current` as for [`Self::renderer_for_live`].
+    pub fn held_renderer(
+        &self,
+        zone: ZoneId,
+        site: &str,
+        tab: TabId,
+        current: &dyn Fn() -> bool,
+    ) -> anyhow::Result<Option<Arc<Mutex<ResidentRenderer>>>> {
+        let key = RendererKey {
+            zone,
+            site: site.to_string(),
+        };
+        let mut state = self.state.lock();
+        if !current() {
+            anyhow::bail!("the page this was for is gone");
+        }
+        Ok(self.placed(&mut state, tab, &key))
+    }
+
     /// The live renderer `tab` has for `key`. One that died or is for another site goes.
     fn placed(&self, state: &mut State, tab: TabId, key: &RendererKey) -> Option<Arc<Mutex<ResidentRenderer>>> {
         let placed = state.renderers.get(&tab)?;

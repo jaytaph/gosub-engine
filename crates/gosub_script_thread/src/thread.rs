@@ -48,6 +48,8 @@ pub type ScriptTask = Box<dyn FnOnce(&mut Slot, &mut Scripts<'_>) + Send>;
 /// that does not call it leaves the script unrun, which then fails, and the due timers unrun
 /// until the next work.
 pub type Lender = Box<dyn Fn(&mut Slot, &mut dyn FnMut(Lent<'_>)) + Send>;
+/// What [`InlinePage::run_timers`] is lent the page with: as a [`Lender`], without a slot.
+pub type Lend<'a> = dyn FnMut(&mut dyn FnMut(Lent<'_>)) + 'a;
 
 /// What [`run_script`] runs.
 #[derive(Clone, Copy)]
@@ -560,8 +562,9 @@ pub fn fire_event(event: &DomEvent, lent: Lent<'_>) -> bool {
 
 /// A page on a thread this crate did not start, for a process with one thread that may start no
 /// other: the same host and the same runs as on a [`ScriptThread`], with a [`ScriptAlarm`] for
-/// its watch. Work is run where it is asked for; there is no queue, and the page's timers do not
-/// run. One per thread: [`fire_event`] and [`page_listens`] reach it there until it is dropped.
+/// its watch. Work is run where it is asked for; there is no queue, and the page's timers run when
+/// [`Self::run_timers`] is called. One per thread: [`fire_event`] and [`page_listens`] reach it
+/// there until it is dropped.
 pub struct InlinePage {
     host: Rc<RefCell<Host>>,
     shared: Arc<Shared>,
@@ -593,6 +596,17 @@ impl InlinePage {
             shared: Arc::clone(&self.shared),
             on_error,
         })
+    }
+
+    /// How long until a timer of the page is due, as [`ScriptHost::next_timer`].
+    pub fn next_timer(&self) -> Option<Duration> {
+        self.host.borrow_mut().made.as_mut()?.as_mut().ok()?.next_timer()
+    }
+
+    /// Runs the page's timers that are due. `lend` is a [`Lender`] for what the caller keeps of
+    /// the page; it is not called when none is due.
+    pub fn run_timers(&self, lend: &mut Lend<'_>) {
+        run_due_timers(&self.host, &self.shared, lend);
     }
 }
 
@@ -684,6 +698,11 @@ fn run_timers(host: &RefCell<Host>, shared: &Shared, slot: &mut Slot, lender: &L
     if slot.is_none() {
         return None;
     }
+    run_due_timers(host, shared, &mut |run| lender(slot, run)).map(|wait| Instant::now() + wait)
+}
+
+/// [`run_timers`] with what `lend` lends; returns how long until the next one is due.
+fn run_due_timers(host: &RefCell<Host>, shared: &Shared, lend: &mut Lend<'_>) -> Option<Duration> {
     let mut kept = host.borrow_mut();
     let host = kept.made.as_mut()?.as_mut().ok()?;
     if host.next_timer()?.is_zero() {
@@ -694,7 +713,7 @@ fn run_timers(host: &RefCell<Host>, shared: &Shared, slot: &mut Slot, lender: &L
         };
         let mut lent = false;
         shared.running(host.as_mut(), running, |host| {
-            lender(slot, &mut |given| {
+            lend(&mut |given| {
                 lent = true;
                 if let Err(e) = host.run_timers_with(given) {
                     log::debug!("the page's timers were ended: {e}");
@@ -707,7 +726,7 @@ fn run_timers(host: &RefCell<Host>, shared: &Shared, slot: &mut Slot, lender: &L
         }
     }
     let host = kept.made.as_mut()?.as_mut().ok()?;
-    host.next_timer().map(|wait| Instant::now() + wait)
+    host.next_timer()
 }
 
 /// Runs one script on the script thread, marked as running while it does. `report` gets
@@ -1100,6 +1119,40 @@ mod tests {
         let page_limit = Duration::from_millis(40);
         assert_eq!(*limits.lock(), vec![page_limit, page_limit, own, LONG]);
         assert!(page.shared.watching.get().is_none(), "no thread to watch it");
+    }
+
+    /// The timers of a page on this thread run when they are asked to, lent what the caller
+    /// lends and bounded by the alarm. One that is not due lends nothing.
+    #[test]
+    fn an_inline_page_runs_its_due_timers_when_asked() {
+        let alarm = TestAlarm::default();
+        let limits = Arc::clone(&alarm.limits);
+        let page = InlinePage::new(
+            Box::new(move || Ok(Box::new(DueHost(Arc::default())) as Box<dyn ScriptHost>)),
+            LONG,
+            Arc::default(),
+            Box::new(alarm),
+        );
+        let lent = std::cell::Cell::new(0);
+        let run = || {
+            page.run_timers(&mut |run| {
+                lent.set(lent.get() + 1);
+                run(Lent::default());
+            })
+        };
+        assert_eq!(page.next_timer(), None, "no host before the first script");
+        run();
+        assert_eq!(lent.get(), 0);
+
+        let _ = page.scripts().run("a", &ScriptOrigin::default(), LONG, Lent::default());
+        assert_eq!(page.next_timer(), Some(Duration::ZERO));
+        run();
+        assert_eq!(lent.get(), 1);
+        assert_eq!(limits.lock().len(), 2, "the script and the timers");
+
+        let (idle, _) = inline_page(LONG);
+        let _ = idle.scripts().run("a", &ScriptOrigin::default(), LONG, Lent::default());
+        idle.run_timers(&mut |_| panic!("nothing is due"));
     }
 
     /// The next page on the thread takes the place of the one before, also when that one goes

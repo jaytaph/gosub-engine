@@ -436,6 +436,13 @@ pub struct BrowsingContext<C: RenderConfiguration = crate::html::DefaultRenderCo
     /// The renderer is to be asked for the whole page, as soon as no pass is out.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
     remote_page_stale: bool,
+    /// When the page in the renderer wants to be woken.
+    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+    remote_wake: RemoteWake,
+    /// The document ([`Self::remote_document`]) whose renderer ended while it ran timers. It is
+    /// shown again but not woken any more: its timers could end the next renderer too, for ever.
+    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+    remote_not_woken: Option<u64>,
     /// The thread that sends this tab's scripts to its renderer, one after the other;
     /// started with the first script.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -624,6 +631,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             remote_page_changed: Default::default(),
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
             remote_page_stale: false,
+            #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+            remote_wake: RemoteWake::default(),
+            #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+            remote_not_woken: None,
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
             remote_script_queue: None,
             #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -1851,6 +1862,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         // document the subresource loads are for, and this tab's media
         // preferences, which the renderer has no settings of its own to read.
         let resources = self.tab_resources();
+        let epoch = self.remote_epoch();
         // The whole exchange blocks on the renderer's socket (and, relaying its
         // subresource requests, on the I/O runtime). Blocking a runtime worker
         // while holding its scheduler core can trap tasks woken into this
@@ -1863,7 +1875,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                     .unwrap_or_else(|_| "about:".to_string());
                 let renderer = pool.renderer_for(*zone, &site, *tab)?;
                 let mut renderer = renderer.lock();
-                renderer.navigate_with(
+                let page = renderer.navigate_with(
                     source,
                     &page_url,
                     &self.remote_tab,
@@ -1874,7 +1886,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                     &self.remote_tile_memory,
                     self.hover_leaf.map(|id| id.into()),
                     self.remote_scripts,
-                )
+                )?;
+                self.remote_wake.note(epoch, page.summary.wake_in);
+                Ok(page)
             }
             RemoteRenderer::ForkServer(server) => server.lock().render_page(
                 source,
@@ -2014,6 +2028,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         let resources = self.tab_resources();
         let lost = Arc::clone(&self.remote_page_lost);
         let changed = Arc::clone(&self.remote_page_changed);
+        let wake = self.remote_wake.clone();
         let job: RemoteScriptJob = Box::new(move || {
             let result = (|| {
                 let site = url::Url::parse(&page_url)
@@ -2033,6 +2048,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                     lost.store(started_for.wrapping_add(1), std::sync::atomic::Ordering::Release);
                 }
                 let answer = answer?;
+                wake.note(started_for, answer.wake_in);
                 if answer.page_changed {
                     changed.store(started_for.wrapping_add(1), std::sync::atomic::Ordering::Release);
                 }
@@ -2092,19 +2108,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             tile_pixel_cache: Default::default(),
             scale,
         });
-        // A whole page's render may say where autofocus put the focus; nothing else a
-        // renderer asks for is taken from a pass no input produced.
-        let unprompted = InputProvenance {
-            pointer: false,
-            chord: ClipboardChord::None,
-            scroll_key: None,
-        };
-        self.input_effects.extend(
-            page.effects
-                .into_iter()
-                .filter(|effect| matches!(effect, crate::fork_server::protocol::Effect::Focus { .. }))
-                .map(|effect| (unprompted, effect)),
-        );
+        self.input_effects.extend(unprompted_effects(page.effects));
         self.remote_script_reports.extend(page.scripts);
     }
 
@@ -2181,7 +2185,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 RemotePass::Hover => self.remote_hover_pending = true,
                 RemotePass::Input(event, scroll) => self.queue_remote_input(event, scroll),
                 RemotePass::Resize(size) => self.remote_resize_pending = Some(size),
-                RemotePass::Scroll | RemotePass::Media => {}
+                RemotePass::Scroll | RemotePass::Media | RemotePass::Wake => {}
             }
             return true;
         }
@@ -2216,11 +2220,14 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         // tab holds; the other passes never answer `TileUnchanged`, so they look nothing up.
         // Tiles drawn at another scale are never the same tiles, whatever their hash says.
         let known = match &what {
-            RemotePass::Input(..) | RemotePass::Resize(_) | RemotePass::Media if held_scale == Some(scale) => {
+            RemotePass::Input(..) | RemotePass::Resize(_) | RemotePass::Media | RemotePass::Wake
+                if held_scale == Some(scale) =>
+            {
                 self.remote_tile_memory.clone()
             }
             _ => crate::fork_server::client::TileMemory::default(),
         };
+        let wake = self.remote_wake.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         // The matching completion event (`remote.<kind>`, with the renderer's own lap
         // times) is reported when the result is merged; this is the live half.
@@ -2239,7 +2246,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                         .map(|u| crate::fork_server::site::site_of(&u))
                         .unwrap_or_else(|_| "about:".to_string());
                     let current = || epoch.load(std::sync::atomic::Ordering::Acquire) == started_for;
-                    let renderer = pool.renderer_for_live(zone, &site, tab, &current)?;
+                    let Some(renderer) = pool.held_renderer(zone, &site, tab, &current)? else {
+                        return Ok(crate::fork_server::client::RenderedPage::no_page());
+                    };
                     let mut renderer = renderer.lock();
                     // A navigation that took the renderer first has replaced
                     // the page this pass was for: running it now would render
@@ -2247,7 +2256,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                     if !current() {
                         anyhow::bail!("superseded by a newer page");
                     }
-                    match what {
+                    let page = match what {
                         RemotePass::Scroll => renderer.scroll(&remote_tab, scroll, &resources, &known),
                         RemotePass::Hover => renderer.hover(&remote_tab, hovered, &resources, &known),
                         RemotePass::Input(event, _) => renderer.input(&remote_tab, scroll, event, &resources, &known),
@@ -2255,7 +2264,11 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                         // The page laid out again, not built again: what the user did
                         // on it (focus, typed text) stays.
                         RemotePass::Media => renderer.media_landed(&remote_tab, scroll, &resources, &known),
-                    }
+                        RemotePass::Wake => renderer.wake(&remote_tab, scroll, &resources, &known),
+                    }?;
+                    // while the renderer is held: what it says next is newer
+                    wake.note(started_for, page.summary.wake_in);
+                    Ok(page)
                 })();
                 let _ = tx.send((result, started.elapsed()));
             });
@@ -2315,6 +2328,7 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
         }
 
         let Some(inflight) = self.remote_inflight.as_ref() else {
+            self.wake_remote_page();
             return changed;
         };
         let (result, exchange) = match inflight.rx.try_recv() {
@@ -2330,6 +2344,9 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             return changed;
         };
         let stale = inflight.generation != self.remote_epoch.load(std::sync::atomic::Ordering::Acquire);
+        let woken = matches!(inflight.what, PassKind::Wake);
+        // timers that left the page as it was: no frame for that
+        let mut idle = false;
 
         match result {
             Ok(page) if !stale => {
@@ -2339,7 +2356,12 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 // gets the tiles back.
                 if matches!(
                     inflight.what,
-                    PassKind::Scroll | PassKind::Hover | PassKind::Input(_) | PassKind::Resize | PassKind::Media
+                    PassKind::Scroll
+                        | PassKind::Hover
+                        | PassKind::Input(_)
+                        | PassKind::Resize
+                        | PassKind::Media
+                        | PassKind::Wake
                 ) && page.summary.no_page
                 {
                     log::warn!("resident renderer has no retained page for this tab; rendering it again");
@@ -2352,8 +2374,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                     );
                     // Whatever input waited was for that page.
                     self.remote_input_queue.clear();
+                    // So was the timer. A hidden tab is not rendered again until it is shown.
+                    self.remote_wake.note(self.remote_epoch(), None);
                     self.damage.rebuild();
-                } else if let PassKind::Input(provenance) = inflight.what {
+                } else if let PassKind::Input(_) | PassKind::Wake = inflight.what {
                     report_remote_pass(
                         inflight.what.event_kind(),
                         &self.remote_tab,
@@ -2368,7 +2392,14 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                     }
                     let effects = std::mem::take(&mut self.input_effects);
                     let mut effects = effects;
-                    effects.extend(page.effects.iter().cloned().map(|effect| (provenance, effect)));
+                    match inflight.what {
+                        PassKind::Input(provenance) => {
+                            effects.extend(page.effects.iter().cloned().map(|effect| (provenance, effect)));
+                        }
+                        // no user asked for what comes with a wake-up
+                        _ => effects.extend(unprompted_effects(page.effects.clone())),
+                    }
+                    idle = woken && !relaid && page.tiles.is_empty() && page.evicted.is_empty();
                     let (regions, page_height, page_width, fragment_targets) = (
                         page.hit_regions.clone(),
                         page.summary.page_height,
@@ -2389,7 +2420,13 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                         self.recheck_viewport();
                     }
                     self.input_effects = effects;
-                    self.scroll_dirty = true;
+                    if woken {
+                        // a scroll that came while it ran was not issued
+                        self.recheck_viewport();
+                    }
+                    if !idle {
+                        self.scroll_dirty = true;
+                    }
                 } else if matches!(inflight.what, PassKind::Media | PassKind::Resize) {
                     // A whole page, like a navigate: what came back replaces
                     // this tab's tiles and geometry. Both ship it by content
@@ -2464,6 +2501,10 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 );
                 if !stale {
                     self.damage.rebuild();
+                    if woken {
+                        log::warn!("the renderer ended while the page's timers ran; they do not run any more");
+                        self.remote_not_woken = Some(self.remote_document);
+                    }
                 }
             }
         }
@@ -2480,6 +2521,11 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
                 }
             }
         }
+        // Timers and everything else take turns: a page that always has one due does not hold up
+        // the user, and a user who keeps the pointer moving does not stop its timers.
+        if !woken {
+            self.wake_remote_page();
+        }
         if self.remote_inflight.is_none() {
             if let Some((event, scroll)) = self.remote_input_queue.pop_front() {
                 self.try_remote_pass(RemotePass::Input(event, scroll));
@@ -2489,7 +2535,34 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
             self.remote_hover_pending = false;
             self.damage.escalate(DamageLevel::Paint);
         }
-        true
+        // what the next frame asks of the renderer goes first
+        let waits = self.raster_dirty || !self.damage.is_none();
+        if woken && !waits {
+            self.wake_remote_page();
+        }
+        changed || !idle || waits
+    }
+
+    /// Have the renderer run the page's timers when one is due and no pass is out.
+    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+    fn wake_remote_page(&mut self) {
+        let due = self.remote_wake.at(self.remote_epoch());
+        if self.remote_inflight.is_some()
+            || self.remote_not_woken == Some(self.remote_document)
+            || due.is_none_or(|at| at > std::time::Instant::now())
+        {
+            return;
+        }
+        self.try_remote_pass(RemotePass::Wake);
+    }
+
+    /// Whether [`Self::poll_remote_passes`] has something to do for a page that is not drawn: a
+    /// timer to wait for, or a pass that is out.
+    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+    pub fn remote_page_ticks(&self) -> bool {
+        self.remote_inflight.is_some()
+            || (self.remote_not_woken != Some(self.remote_document)
+                && self.remote_wake.at(self.remote_epoch()).is_some())
     }
 
     /// The user acted on the page: the event goes where the page's DOM is, to a resident
@@ -3705,6 +3778,8 @@ enum RemotePass {
     Input(crate::fork_server::protocol::InputEvent, (f64, f64)),
     /// The viewport changed size: lay the retained page out again at it.
     Resize((f64, f64)),
+    /// A timer of the page's scripts is due.
+    Wake,
 }
 
 #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -3716,8 +3791,45 @@ impl RemotePass {
             RemotePass::Media => PassKind::Media,
             RemotePass::Input(event, _) => PassKind::Input(InputProvenance::of(event)),
             RemotePass::Resize(_) => PassKind::Resize,
+            RemotePass::Wake => PassKind::Wake,
         }
     }
+}
+
+/// When the page in the renderer wants to be woken, with the [`BrowsingContext::remote_epoch`]
+/// it said so under. Noted by whoever holds the renderer: a pass, a script, a full render.
+#[cfg(all(feature = "process-isolation", target_os = "linux"))]
+#[derive(Clone, Default)]
+struct RemoteWake(Arc<parking_lot::Mutex<Option<(u64, std::time::Instant)>>>);
+
+#[cfg(all(feature = "process-isolation", target_os = "linux"))]
+impl RemoteWake {
+    fn note(&self, epoch: u64, wake_in: Option<u32>) {
+        let at = wake_in.map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms.into()));
+        *self.0.lock() = at.map(|at| (epoch, at));
+    }
+
+    /// When the page of `epoch` wants to be woken.
+    fn at(&self, epoch: u64) -> Option<std::time::Instant> {
+        self.0.lock().filter(|(of, _)| *of == epoch).map(|(_, at)| at)
+    }
+}
+
+/// What is taken of `effects` from a pass no input produced: where the focus went (autofocus, or
+/// a script moved it), and nothing else a renderer asks for.
+#[cfg(all(feature = "process-isolation", target_os = "linux"))]
+fn unprompted_effects(
+    effects: Vec<crate::fork_server::protocol::Effect>,
+) -> impl Iterator<Item = (InputProvenance, crate::fork_server::protocol::Effect)> {
+    let unprompted = InputProvenance {
+        pointer: false,
+        chord: ClipboardChord::None,
+        scroll_key: None,
+    };
+    effects
+        .into_iter()
+        .filter(|effect| matches!(effect, crate::fork_server::protocol::Effect::Focus { .. }))
+        .map(move |effect| (unprompted, effect))
 }
 
 /// What a pass in flight is, as the poll side needs it: the kind, and for an
@@ -3731,6 +3843,7 @@ enum PassKind {
     Media,
     Input(InputProvenance),
     Resize,
+    Wake,
 }
 
 #[cfg(all(feature = "process-isolation", target_os = "linux"))]
@@ -3742,6 +3855,7 @@ impl PassKind {
             PassKind::Media => "remote.media",
             PassKind::Input(_) => "remote.input",
             PassKind::Resize => "remote.resize",
+            PassKind::Wake => "remote.wake",
         }
     }
 }
@@ -4577,6 +4691,108 @@ mod tests {
             ctx.set_test_document(Arc::new(doc));
 
             assert_eq!(ctx.remote_tile_memory.bytes(), 0, "the web page's tiles are dropped");
+        }
+
+        /// No user is behind a timer: of what a renderer asks with a wake's answer only the
+        /// focus is taken, as from a whole page.
+        #[test]
+        fn a_wake_brings_the_focus_and_nothing_else_it_asks_for() {
+            use crate::fork_server::protocol::Effect;
+            let mut page = empty_page();
+            page.effects = vec![
+                Effect::Navigate {
+                    url: "https://elsewhere.test/".into(),
+                    post: false,
+                    body: None,
+                    referrer_policy: None,
+                },
+                Effect::ClipboardWrite { text: "taken".into() },
+                Effect::PasteRequested,
+                Effect::Focus {
+                    focused: true,
+                    editable: true,
+                    bounds: None,
+                },
+            ];
+            let mut ctx = answered(RemotePass::Wake, 0.0, page);
+            ctx.poll_remote_passes();
+            let effects = ctx.take_input_effects();
+            assert!(
+                matches!(effects.as_slice(), [(_, Effect::Focus { focused: true, .. })]),
+                "{effects:?}"
+            );
+        }
+
+        /// Timers that left the page as it was ask for no frame; ones that changed it do.
+        #[test]
+        fn a_wake_that_changed_nothing_asks_for_no_frame() {
+            let polled = |page| {
+                let mut ctx = answered(RemotePass::Wake, 0.0, page);
+                ctx.damage = Damage::none();
+                ctx.raster_dirty = false;
+                ctx.scroll_dirty = false;
+                (ctx.poll_remote_passes(), ctx.scroll_dirty)
+            };
+            assert_eq!(polled(empty_page()), (false, false));
+            let mut evicted = empty_page();
+            evicted.evicted.push(1);
+            assert_eq!(polled(evicted), (true, true));
+        }
+
+        /// A page is woken at the time it asked for, not for what the page before it asked for,
+        /// nor when it asked for nothing.
+        #[test]
+        fn a_wake_up_is_for_the_page_that_asked() {
+            use std::sync::atomic::Ordering;
+            let mut ctx = BrowsingContext::<DefaultRenderConfig>::new(settings_store::default_config());
+            assert!(!ctx.remote_page_ticks());
+            ctx.remote_wake.note(ctx.remote_epoch(), None);
+            assert!(!ctx.remote_page_ticks());
+            ctx.remote_wake.note(ctx.remote_epoch(), Some(0));
+            assert!(ctx.remote_page_ticks());
+            ctx.remote_not_woken = Some(ctx.remote_document);
+            assert!(!ctx.remote_page_ticks(), "its renderer ended in a timer");
+            ctx.remote_not_woken = None;
+            ctx.remote_epoch.fetch_add(1, Ordering::AcqRel);
+            assert!(!ctx.remote_page_ticks());
+        }
+
+        /// A page its renderer lost is not woken until it is rendered again, whatever the answer
+        /// says: a hidden tab is not rendered before it is shown.
+        #[test]
+        fn a_page_the_renderer_lost_is_not_woken_again() {
+            let mut page = no_page();
+            page.summary.wake_in = Some(0);
+            let mut ctx = answered(RemotePass::Wake, 0.0, page);
+            ctx.remote_wake.note(ctx.remote_epoch(), Some(0));
+            ctx.damage = Damage::none();
+            assert!(ctx.poll_remote_passes());
+            assert!(!ctx.remote_page_ticks());
+            assert!(!ctx.damage.is_none(), "rendered again when shown");
+        }
+
+        /// A pass for a tab without a renderer says there is no page and starts none: here
+        /// starting one is an error.
+        #[test]
+        fn a_pass_starts_no_renderer() {
+            use crate::fork_server::client::ForkServer;
+            use crate::fork_server::pool::RendererPool;
+            for what in [RemotePass::Wake, RemotePass::Media, RemotePass::Scroll] {
+                let mut ctx = BrowsingContext::<DefaultRenderConfig>::new(settings_store::default_config());
+                let fork_server = Arc::new(parking_lot::Mutex::new(ForkServer::stopped_for_test()));
+                ctx.remote_renderer = Some(RemoteRenderer::Resident {
+                    pool: Arc::new(RendererPool::new(fork_server, None)),
+                    zone: crate::zone::ZoneId::new(),
+                    tab: crate::tab::TabId::new(),
+                });
+                ctx.document_url = Some(Url::parse("https://site.test/").unwrap());
+                ctx.document_source = Some(Arc::from("<p>web</p>"));
+                let kind = what.kind().event_kind();
+                assert!(ctx.try_remote_pass(what), "{kind}");
+                let inflight = ctx.remote_inflight.take().expect("a pass");
+                let (page, _) = inflight.rx.recv().expect("an answer");
+                assert!(page.is_ok_and(|page| page.summary.no_page), "{kind}");
+            }
         }
 
         fn empty_page() -> crate::fork_server::client::RenderedPage {
