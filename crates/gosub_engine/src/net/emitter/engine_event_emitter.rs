@@ -3,7 +3,8 @@ use crate::engine::types::{EventChannel, RequestId, ResourceChannel};
 use crate::engine::LoadError;
 use crate::events::{EngineEvent, ResourceUpdate};
 use crate::net::detail::{
-    AuthChallenge, AuthTarget, CacheOutcome, ConnectionPeer, HttpVersion, RequestChange, UpgradeReason,
+    AuthChallenge, AuthTarget, CacheOutcome, ConnectionPeer, DnsFailureKind, DnsSource, HttpVersion, RequestChange,
+    UpgradeReason,
 };
 use crate::net::emitter::{report_url, NetObserver};
 use crate::net::events::NetEvent;
@@ -160,12 +161,37 @@ impl NetObserver for EngineEventEmitter {
 
     fn on_event(&self, ev: NetEvent) {
         match ev {
-            NetEvent::DnsResolved { host, elapsed, .. } => {
+            NetEvent::DnsResolved {
+                host,
+                elapsed,
+                addrs,
+                source,
+                cached,
+                ..
+            } => {
                 self.emit(ResourceEvent::DnsResolved {
                     request_id: self.req_id,
                     reference: self.reference,
                     host,
                     elapsed_us: elapsed.as_micros() as u64,
+                    addrs: addrs.iter().map(|addr| addr.ip()).collect(),
+                    source: source.as_deref().map(DnsSource::from_net),
+                    cached,
+                });
+            }
+            NetEvent::DnsFailed {
+                host,
+                elapsed,
+                kind,
+                message,
+            } => {
+                self.emit(ResourceEvent::DnsFailed {
+                    request_id: self.req_id,
+                    reference: self.reference,
+                    host,
+                    elapsed_us: elapsed.as_micros() as u64,
+                    kind: DnsFailureKind::from_net(kind),
+                    message,
                 });
             }
             NetEvent::Connected { elapsed } => {
@@ -783,6 +809,69 @@ mod tests {
 
     fn url(s: &str) -> url::Url {
         url::Url::parse(s).unwrap()
+    }
+
+    /// A lookup goes on with its answer and source. `localhost` has no source, and one this
+    /// build has no name for is not taken for another.
+    #[test]
+    fn a_lookup_is_reported_with_its_answer() {
+        for (source, want) in [
+            (Some("doh"), Some(DnsSource::Doh)),
+            (Some("carrier pigeon"), Some(DnsSource::Other)),
+            (None, None),
+        ] {
+            let (ev, id) = forward(NetEvent::DnsResolved {
+                host: "a.test".into(),
+                elapsed: std::time::Duration::from_micros(7),
+                addr_count: 2,
+                addrs: vec!["192.0.2.1:0".parse().unwrap(), "[2001:db8::1]:0".parse().unwrap()],
+                source: source.map(str::to_string),
+                cached: true,
+            });
+            let ResourceEvent::DnsResolved {
+                request_id,
+                host,
+                elapsed_us,
+                addrs,
+                source,
+                cached,
+                ..
+            } = ev
+            else {
+                panic!("expected a lookup, got {ev:?}");
+            };
+            assert_eq!((request_id, host.as_str(), elapsed_us, cached), (id, "a.test", 7, true));
+            let want_addrs: Vec<std::net::IpAddr> = vec!["192.0.2.1".parse().unwrap(), "2001:db8::1".parse().unwrap()];
+            assert_eq!((addrs, source), (want_addrs, want));
+        }
+    }
+
+    /// A failed lookup is reported, and is not the end of the request: another attempt can
+    /// follow.
+    #[test]
+    fn a_failed_lookup_is_reported_with_its_kind() {
+        let (ev, id) = forward(NetEvent::DnsFailed {
+            host: "a.test".into(),
+            elapsed: std::time::Duration::from_micros(7),
+            kind: gosub_sonar::net::transport::DnsFailureKind::Misconfigured,
+            message: "dns.mode: bad".into(),
+        });
+        let ResourceEvent::DnsFailed {
+            request_id,
+            host,
+            elapsed_us,
+            kind,
+            message,
+            ..
+        } = ev
+        else {
+            panic!("expected a failed lookup, got {ev:?}");
+        };
+        assert_eq!((request_id, host.as_str(), elapsed_us), (id, "a.test", 7));
+        assert_eq!(
+            (kind, message.as_str()),
+            (DnsFailureKind::Misconfigured, "dns.mode: bad")
+        );
     }
 
     #[test]

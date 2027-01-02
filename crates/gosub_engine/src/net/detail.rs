@@ -1,17 +1,18 @@
 //! What the network stack did to a request on the way, beyond sending it: the cache, an auth
-//! challenge, an `https` upgrade, a policy that changed the request, a retry, a TLS failure,
-//! and the connection a response came over.
+//! challenge, an `https` upgrade, a policy that changed the request, a retry, a DNS lookup, a
+//! TLS failure, and the connection a response came over.
 //!
 //! The engine's own copies of gosub-sonar's types, carried by the matching
 //! [`ResourceEvent`](crate::engine::events::ResourceEvent) variants and by
-//! [`LoadError::Tls`](crate::engine::LoadError::Tls). Mirrored rather than re-exported, like
+//! [`LoadError`](crate::engine::LoadError). Mirrored rather than re-exported, like
 //! [`BlockReason`](crate::net::BlockReason), so sonar can grow a case without that being a
 //! breaking change here; a case this build does not know arrives as `Other`. Serialisable
-//! because a TLS failure can be classified in the network process and cross to the broker.
+//! because a failure can be classified in the network process and cross to the broker.
 
 use gosub_sonar::net::auth as sonar_auth;
 use gosub_sonar::net::cache as sonar_cache;
 use gosub_sonar::net::tls as sonar_tls;
+use gosub_sonar::net::transport as sonar_transport;
 use gosub_sonar::net::types as sonar_types;
 use std::fmt::{Display, Formatter};
 
@@ -231,6 +232,151 @@ impl Display for RequestChange {
             Self::MethodDowngraded { from, to } => write!(f, "method changed from {from} to {to}, body dropped"),
             Self::Other { description } => f.write_str(description),
         }
+    }
+}
+
+/// Where the answer to a DNS lookup came from. A cached answer keeps the source it had first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub enum DnsSource {
+    /// The user's own table (`dns.local.table`).
+    Override,
+    /// The hosts file, read by the engine.
+    Hosts,
+    /// The system's resolver.
+    System,
+    /// A nameserver the engine asked itself.
+    Nameserver,
+    /// A DNS over HTTPS server.
+    Doh,
+    /// A DNS over TLS server.
+    Dot,
+    /// A source this build does not know.
+    Other,
+}
+
+impl DnsSource {
+    /// The source of an answer of the engine's resolver. `None` for an address and `localhost`,
+    /// which are not looked up.
+    pub(crate) fn of(source: gosub_dns::Source) -> Option<Self> {
+        use gosub_dns::Source as S;
+        Some(match source {
+            S::Literal | S::Localhost => return None,
+            S::Override => Self::Override,
+            S::Hosts => Self::Hosts,
+            S::System => Self::System,
+            S::Nameserver => Self::Nameserver,
+            S::Doh => Self::Doh,
+            S::Dot => Self::Dot,
+            _ => Self::Other,
+        })
+    }
+
+    /// The name it has in the network layer's events, which carry a source as text.
+    pub(crate) fn as_net(self) -> &'static str {
+        match self {
+            Self::Override => "override",
+            Self::Hosts => "hosts",
+            Self::System => "system",
+            Self::Nameserver => "nameserver",
+            Self::Doh => "doh",
+            Self::Dot => "dot",
+            Self::Other => "other",
+        }
+    }
+
+    /// Map the network layer's name for a source into the engine's vocabulary.
+    pub fn from_net(source: &str) -> Self {
+        match source {
+            "override" => Self::Override,
+            "hosts" => Self::Hosts,
+            "system" => Self::System,
+            "nameserver" => Self::Nameserver,
+            "doh" => Self::Doh,
+            "dot" => Self::Dot,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl Display for DnsSource {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Override => "DNS override",
+            Self::Hosts => "hosts file",
+            Self::System => "system resolver",
+            Self::Nameserver => "nameserver",
+            Self::Doh => "DNS over HTTPS",
+            Self::Dot => "DNS over TLS",
+            Self::Other => "another source",
+        })
+    }
+}
+
+/// Why a DNS lookup failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub enum DnsFailureKind {
+    /// The name does not exist.
+    NotFound,
+    /// The name exists but has no addresses.
+    NoAddresses,
+    /// The user blocked the name.
+    Blocked,
+    /// No answer came in time.
+    Timeout,
+    /// The name has an address the document may not reach (the private-network policy). The
+    /// request fails as [`BlockReason::DnsPolicy`](crate::net::BlockReason::DnsPolicy).
+    Refused,
+    /// The DNS settings are invalid, so nothing was looked up. Retrying will not help until
+    /// they are changed.
+    Misconfigured,
+    /// Anything else, such as a DNS server that cannot be reached.
+    Other,
+}
+
+impl DnsFailureKind {
+    /// Map the network layer's kind into the engine's vocabulary.
+    pub fn from_net(kind: sonar_transport::DnsFailureKind) -> Self {
+        use sonar_transport::DnsFailureKind as K;
+        match kind {
+            K::NotFound => Self::NotFound,
+            K::NoAddresses => Self::NoAddresses,
+            K::Blocked => Self::Blocked,
+            K::Timeout => Self::Timeout,
+            K::Refused => Self::Refused,
+            K::Misconfigured => Self::Misconfigured,
+            _ => Self::Other,
+        }
+    }
+
+    /// Back into the network layer's kind, for a failure that crossed from the network process.
+    #[cfg(feature = "process-isolation")]
+    pub(crate) fn to_net(self) -> sonar_transport::DnsFailureKind {
+        use sonar_transport::DnsFailureKind as K;
+        match self {
+            Self::NotFound => K::NotFound,
+            Self::NoAddresses => K::NoAddresses,
+            Self::Blocked => K::Blocked,
+            Self::Timeout => K::Timeout,
+            Self::Refused => K::Refused,
+            Self::Misconfigured => K::Misconfigured,
+            Self::Other => K::Other,
+        }
+    }
+}
+
+impl Display for DnsFailureKind {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotFound => "name not found",
+            Self::NoAddresses => "name has no addresses",
+            Self::Blocked => "name blocked",
+            Self::Timeout => "lookup timed out",
+            Self::Refused => "refused by policy",
+            Self::Misconfigured => "DNS settings invalid",
+            Self::Other => "lookup failed",
+        })
     }
 }
 

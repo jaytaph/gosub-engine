@@ -10,7 +10,8 @@ use crate::cookies::Cookie;
 use crate::engine::errors::LoadError;
 use crate::engine::types::{NavigationId, RequestId};
 use crate::net::detail::{
-    AuthChallenge, AuthTarget, CacheOutcome, ConnectionPeer, HttpVersion, RequestChange, UpgradeReason,
+    AuthChallenge, AuthTarget, CacheOutcome, ConnectionPeer, DnsFailureKind, DnsSource, HttpVersion, RequestChange,
+    UpgradeReason,
 };
 use crate::net::req_ref_tracker::RequestReference;
 #[cfg(feature = "unstable-api")]
@@ -782,10 +783,11 @@ pub enum ResourceEvent {
         /// Headers the net stack set, as name/value pairs
         headers: Vec<(String, String)>,
     },
-    /// How long name resolution took for this request's connection.
+    /// The DNS lookup for this request's connection: the answer, and how long it took.
     ///
     /// Only for a request that opened a connection: one served by a pooled connection
-    /// resolves nothing and reports nothing, which is itself worth seeing.
+    /// resolves nothing and reports nothing, which is itself worth seeing. Through a proxy that
+    /// looks the page's host up itself, the lookup is the proxy's own name.
     DnsResolved {
         /// Request this belongs to
         request_id: RequestId,
@@ -795,6 +797,31 @@ pub enum ResourceEvent {
         host: String,
         /// How long resolution took, in microseconds
         elapsed_us: u64,
+        /// The addresses, in the order the resolver gave them
+        addrs: Vec<std::net::IpAddr>,
+        /// Where the answer came from; `None` for `localhost`, which is not looked up
+        source: Option<DnsSource>,
+        /// Whether the answer came from the engine's DNS cache
+        cached: bool,
+    },
+    /// The DNS lookup for this request's connection failed, or its answer was refused.
+    ///
+    /// Not the end of the request: it may be tried again, and each attempt reports its own.
+    /// The end is a [`ResourceEvent::Failed`] with [`LoadError::Dns`], or with
+    /// [`LoadError::Blocked`] for a refused answer.
+    DnsFailed {
+        /// Request this belongs to
+        request_id: RequestId,
+        /// What initiated it
+        reference: RequestReference,
+        /// Host that was looked up
+        host: String,
+        /// How long the lookup took to fail, in microseconds
+        elapsed_us: u64,
+        /// Why it failed
+        kind: DnsFailureKind,
+        /// The failure in words; it can name the address that was refused
+        message: String,
     },
     /// How long establishing the connection took, resolution included.
     ///

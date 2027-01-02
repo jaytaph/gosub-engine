@@ -192,6 +192,7 @@ fn main() {
         "engine-proxy" => engine_proxy(),
         "engine-dns-live" => engine_dns_live(),
         "engine-dns-cache" => engine_dns_cache(),
+        "engine-dns-report" => engine_dns_report(),
         "engine-dns-ask" => engine_dns_ask(),
         "engine-gemini" => engine_gemini(),
         "engine-security" => engine_security(),
@@ -380,7 +381,8 @@ fn resolve() -> i32 {
         FetchOutcome::Error(e)
         | FetchOutcome::Failed { message: e, .. }
         | FetchOutcome::CertificateChanged { message: e, .. }
-        | FetchOutcome::IdentityAsked { message: e, .. } => {
+        | FetchOutcome::IdentityAsked { message: e, .. }
+        | FetchOutcome::NotResolved { message: e, .. } => {
             println!("resolution failed as it should: {e}")
         }
         FetchOutcome::TooLarge { max } => {
@@ -405,7 +407,8 @@ fn resolve() -> i32 {
             FetchOutcome::Error(e)
             | FetchOutcome::Failed { message: e, .. }
             | FetchOutcome::CertificateChanged { message: e, .. }
-            | FetchOutcome::IdentityAsked { message: e, .. } => {
+            | FetchOutcome::IdentityAsked { message: e, .. }
+            | FetchOutcome::NotResolved { message: e, .. } => {
                 eprintln!("{reach:?} fetcher failed for the wrong reason: {e}");
                 net.shutdown();
                 return 1;
@@ -1782,6 +1785,218 @@ fn engine_dns_cache() -> i32 {
     }))
 }
 
+/// What the engine reports about its DNS lookups, with the network process on (`net`) or off
+/// (`in-process`): each navigation goes to a port nothing listens on, so it looks its name up
+/// and fails, and its `ResourceEvent`s and error say where the answer came from or why there is
+/// none. Last a public document's stylesheet on a name at a loopback address, and settings that
+/// cannot be used.
+fn engine_dns_report() -> i32 {
+    use gosub_config::settings::Setting;
+    use gosub_engine::events::{
+        BlockReason, DnsFailureKind, DnsSource, EngineEvent, LoadError, NavigationEvent, ResourceEvent, TabCommand,
+    };
+    use gosub_engine::zone::DnsCache;
+
+    let net = match std::env::args().nth(2).as_deref() {
+        Some("net") => true,
+        Some("in-process") => false,
+        other => {
+            eprintln!("unknown variant {other:?}; one of net, in-process");
+            return 2;
+        }
+    };
+    let Ok((dns_port, _asked)) = dns_server(false) else {
+        eprintln!("could not start the DNS server");
+        return 1;
+    };
+    let Ok((_closed, port)) = gosub_dns::test_server::closed_port() else {
+        eprintln!("could not hold a closed port");
+        return 1;
+    };
+    let runtime = match engine_runtime() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    exit_code(runtime.block_on(async move {
+        let (mut engine, mut events) = start_engine([
+            ("security.network_process", Setting::Bool(net)),
+            // The engine loads the stylesheet itself, whatever this was built with.
+            ("security.renderer_process", Setting::Bool(false)),
+            ("dns.mode", Setting::String("nameservers".into())),
+            (
+                "dns.remote.nameservers",
+                Setting::Map(vec![format!("127.0.0.1:{dns_port}")]),
+            ),
+            ("dns.remote.use_hosts_file", Setting::Bool(false)),
+            ("dns.local.table", Setting::Map(vec!["here.test=127.0.0.1".into()])),
+        ])
+        .await?;
+        net_process_is(&engine, net).await?;
+        let mut resources = engine.subscribe_resource_events();
+        let (Ok(mut off), Ok(mut shared)) = (
+            engine.zone_builder().dns_cache(DnsCache::Off).create(),
+            engine.zone_builder().create(),
+        ) else {
+            return Err("could not create the zones".to_string());
+        };
+        let (Ok(off_tab), Ok(shared_tab)) = (off.tab_builder().create().await, shared.tab_builder().create().await)
+        else {
+            return Err("could not create the tabs".to_string());
+        };
+
+        /// The first lookup of the next request that fails, and the error it fails with.
+        async fn lookup(
+            resources: &mut tokio::sync::broadcast::Receiver<gosub_engine::events::ResourceUpdate>,
+            what: &str,
+        ) -> Result<(ResourceEvent, LoadError), String> {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+            let mut first = None;
+            loop {
+                match tokio::time::timeout_at(deadline, resources.recv()).await {
+                    Ok(Ok(update)) => match update.event {
+                        event @ (ResourceEvent::DnsResolved { .. } | ResourceEvent::DnsFailed { .. }) => {
+                            first.get_or_insert(event);
+                        }
+                        ResourceEvent::Failed { error, .. } => {
+                            let first = first.ok_or_else(|| format!("{what}: no lookup was reported ({error})"))?;
+                            return Ok((first, error));
+                        }
+                        _ => {}
+                    },
+                    Ok(Err(e)) => return Err(format!("{what}: {e}")),
+                    Err(_) => return Err(format!("{what}: timed out")),
+                }
+            }
+        }
+
+        let result = async {
+            let mut visit = async |tab: &gosub_engine::tab::TabHandle, host: &str| {
+                let url = format!("http://{host}:{port}/");
+                tab.navigate(url.clone())
+                    .await
+                    .map_err(|e| format!("navigate {url}: {e:?}"))?;
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+                let failed = |event: &EngineEvent| {
+                    matches!(
+                        event,
+                        EngineEvent::Navigation {
+                            event: NavigationEvent::Failed { .. },
+                            ..
+                        }
+                    )
+                };
+                let EngineEvent::Navigation {
+                    event: NavigationEvent::Failed { error, .. },
+                    ..
+                } = next_engine_event(&mut events, deadline, &url, failed).await?
+                else {
+                    return Err(format!("{url} did not fail"));
+                };
+                let (event, reported) = lookup(&mut resources, &url).await?;
+                // The request's own end is typed with the network process on too.
+                let typed = match (&error, &reported) {
+                    (LoadError::Dns { kind, .. }, LoadError::Dns { kind: reported, .. }) => kind == reported,
+                    (_, reported) => matches!(reported, LoadError::Connect { .. }),
+                };
+                if !typed {
+                    return Err(format!(
+                        "{url} failed with {error:?}, and its request with {reported:?}"
+                    ));
+                }
+                Ok::<_, String>((event, error))
+            };
+
+            use DnsSource::{Nameserver, Override};
+            for (tab, host, from, was_cached) in [
+                (&shared_tab, "dns.test", Nameserver, false),
+                (&shared_tab, "dns.test", Nameserver, true),
+                (&off_tab, "dns.test", Nameserver, false),
+                (&shared_tab, "here.test", Override, false),
+            ] {
+                match visit(tab, host).await? {
+                    (
+                        ResourceEvent::DnsResolved {
+                            host: asked,
+                            addrs,
+                            source,
+                            cached,
+                            ..
+                        },
+                        LoadError::Connect { .. } | LoadError::Other { .. },
+                    ) if asked == host
+                        && source == Some(from)
+                        && cached == was_cached
+                        && addrs == [std::net::IpAddr::from([127, 0, 0, 1])] => {}
+                    other => return Err(format!("{host} ({from:?}, cached: {was_cached}): {other:?}")),
+                }
+            }
+            match visit(&shared_tab, "gone.test").await? {
+                (
+                    ResourceEvent::DnsFailed {
+                        kind: DnsFailureKind::NotFound,
+                        ..
+                    },
+                    LoadError::Dns {
+                        kind: DnsFailureKind::NotFound,
+                        ..
+                    },
+                ) => {}
+                other => return Err(format!("gone.test: {other:?}")),
+            }
+            engine
+                .settings()
+                .set("dns.mode", Setting::String("doh".into()))
+                .map_err(|e| format!("could not set dns.mode: {e}"))?;
+            match visit(&shared_tab, "dns.test").await? {
+                (
+                    ResourceEvent::DnsFailed {
+                        kind: DnsFailureKind::Misconfigured,
+                        ..
+                    },
+                    error @ LoadError::Dns {
+                        kind: DnsFailureKind::Misconfigured,
+                        ..
+                    },
+                ) if error.to_string().starts_with("the DNS settings cannot be used: ")
+                    && error.to_string().contains("dns.remote.doh.url: ") => {}
+                other => return Err(format!("invalid settings: {other:?}")),
+            }
+            // The table still answers. A document from the public internet may not load from
+            // the address it gives.
+            shared_tab
+                .send(TabCommand::LoadHtml {
+                    html: format!("<link rel=\"stylesheet\" href=\"http://here.test:{port}/a.css\"><p>public"),
+                    base_url: "http://public.test/".to_string(),
+                    failed_nav_id: None,
+                })
+                .await
+                .map_err(|e| format!("LoadHtml: {e:?}"))?;
+            match lookup(&mut resources, "the stylesheet").await? {
+                (
+                    ResourceEvent::DnsFailed {
+                        host,
+                        kind: DnsFailureKind::Refused,
+                        ..
+                    },
+                    LoadError::Blocked {
+                        reason: BlockReason::DnsPolicy,
+                    },
+                ) if host == "here.test" => {}
+                other => return Err(format!("a loopback stylesheet of a public page: {other:?}")),
+            }
+            Ok(format!("every lookup was reported (net: {net})"))
+        }
+        .await;
+        engine.close_zone(off).await;
+        engine.close_zone(shared).await;
+        let _ = engine.shutdown().await;
+        result
+    }))
+}
+
 /// `doh` mode inside the sandboxed network process: the child asks a DoH server over HTTPS
 /// and checks its certificate there. The server runs in the test; its port and the CA that
 /// signed its certificate (hex DER) are the arguments. The certificate is for `dns.test`, and
@@ -2160,11 +2375,17 @@ fn untrusted() -> i32 {
     };
     let outcome = runtime.block_on(net.fetch(out, &cancel, None)).outcome;
     net.shutdown();
+    const UNKNOWN_ISSUER: &str = "invalid peer certificate: UnknownIssuer";
     match outcome {
         // Not just any refusal: without trustd the verifier refuses every certificate, with
         // an internal error instead.
-        FetchOutcome::Error(e) if e.contains("invalid peer certificate: UnknownIssuer") => {
+        // With `doh` it is the lookup that failed.
+        FetchOutcome::Error(e) if variant != "doh" && e.contains(UNKNOWN_ISSUER) => {
             println!("{target} ({variant}): the platform's verifier refused the certificate: {e}");
+            0
+        }
+        FetchOutcome::NotResolved { message: e, .. } if variant == "doh" && e.contains(UNKNOWN_ISSUER) => {
+            println!("{target} ({variant}): the platform's verifier refused the DoH server's certificate: {e}");
             0
         }
         other => {
@@ -10690,7 +10911,8 @@ fn stream() -> i32 {
         FetchOutcome::Error(e)
         | FetchOutcome::Failed { message: e, .. }
         | FetchOutcome::CertificateChanged { message: e, .. }
-        | FetchOutcome::IdentityAsked { message: e, .. } => Err(format!("fetch failed: {e}")),
+        | FetchOutcome::IdentityAsked { message: e, .. }
+        | FetchOutcome::NotResolved { message: e, .. } => Err(format!("fetch failed: {e}")),
         FetchOutcome::TooLarge { max } => Err(format!("fetch failed: body over {max} bytes")),
     };
     net.shutdown();
@@ -12196,7 +12418,8 @@ fn direct() -> i32 {
         FetchOutcome::Error(e)
         | FetchOutcome::Failed { message: e, .. }
         | FetchOutcome::CertificateChanged { message: e, .. }
-        | FetchOutcome::IdentityAsked { message: e, .. } => {
+        | FetchOutcome::IdentityAsked { message: e, .. }
+        | FetchOutcome::NotResolved { message: e, .. } => {
             eprintln!("fetch through the network process failed: {e}");
             1
         }
@@ -12613,7 +12836,8 @@ fn oversized() -> i32 {
         FetchOutcome::Error(e)
         | FetchOutcome::Failed { message: e, .. }
         | FetchOutcome::CertificateChanged { message: e, .. }
-        | FetchOutcome::IdentityAsked { message: e, .. } => {
+        | FetchOutcome::IdentityAsked { message: e, .. }
+        | FetchOutcome::NotResolved { message: e, .. } => {
             eprintln!("the oversized body failed: {e}");
             net.shutdown();
             return 1;
@@ -12659,7 +12883,8 @@ fn oversized() -> i32 {
         FetchOutcome::Error(e)
         | FetchOutcome::Failed { message: e, .. }
         | FetchOutcome::CertificateChanged { message: e, .. }
-        | FetchOutcome::IdentityAsked { message: e, .. } => {
+        | FetchOutcome::IdentityAsked { message: e, .. }
+        | FetchOutcome::NotResolved { message: e, .. } => {
             eprintln!("the link did not survive the oversized body: {e}");
             1
         }

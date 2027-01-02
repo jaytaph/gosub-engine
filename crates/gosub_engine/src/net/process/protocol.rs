@@ -615,6 +615,12 @@ pub enum NetEventWire {
         source: Option<String>,
         cached: bool,
     },
+    DnsFailed {
+        host: String,
+        elapsed_us: u64,
+        kind: crate::net::detail::DnsFailureKind,
+        message: String,
+    },
     Connected {
         elapsed_us: u64,
     },
@@ -737,6 +743,17 @@ impl NetEventWire {
                 addrs: addrs.clone(),
                 source: source.clone(),
                 cached: *cached,
+            },
+            NetEvent::DnsFailed {
+                host,
+                elapsed,
+                kind,
+                message,
+            } => Self::DnsFailed {
+                host: host.clone(),
+                elapsed_us: us(elapsed),
+                kind: detail::DnsFailureKind::from_net(*kind),
+                message: message.clone(),
             },
             NetEvent::Connected { elapsed } => Self::Connected {
                 elapsed_us: us(elapsed),
@@ -900,6 +917,17 @@ impl NetEventWire {
                     cached,
                 }
             }
+            Self::DnsFailed {
+                host,
+                elapsed_us,
+                kind,
+                message,
+            } => NetEvent::DnsFailed {
+                host: cut(host),
+                elapsed: Duration::from_micros(elapsed_us),
+                kind: kind.to_net(),
+                message: cut(message),
+            },
             Self::Connected { elapsed_us } => NetEvent::Connected {
                 elapsed: Duration::from_micros(elapsed_us),
             },
@@ -1161,6 +1189,12 @@ pub enum FetchOutcome {
     /// The body went over the request's `max_bytes` (`NetError::BodyTooLarge`), so the
     /// broker can give back the error the in-process fetcher gives. One integer.
     TooLarge { max: u64 },
+    /// A name the request needed did not resolve, so the broker can give back the error the
+    /// in-process fetcher gives. `message` is that error's own text.
+    NotResolved {
+        kind: crate::net::detail::DnsFailureKind,
+        message: String,
+    },
     /// An engine protocol's request failed after first visits showed certificates, which
     /// the broker pins as for `Ok`: a server that answered stays pinned.
     Failed {
@@ -1199,7 +1233,7 @@ impl FetchOutcome {
             | Self::Failed { certificates, .. }
             | Self::CertificateChanged { certificates, .. }
             | Self::IdentityAsked { certificates, .. } => certificates,
-            Self::Streaming { .. } | Self::Error(_) | Self::TooLarge { .. } => &[],
+            Self::Streaming { .. } | Self::Error(_) | Self::TooLarge { .. } | Self::NotResolved { .. } => &[],
         }
     }
 }
@@ -1530,6 +1564,42 @@ mod tests {
                     assert_eq!((addr_count, a, s, c), (addrs.len(), addrs, source, cached));
                 }
                 other => panic!("not a lookup: {other:?}"),
+            }
+        }
+    }
+
+    /// A failed lookup reaches the broker's observer with its kind, its strings cut: they are
+    /// the child's.
+    #[test]
+    fn dns_failed_crosses_the_link() {
+        use crate::net::events::NetEvent;
+        use gosub_sonar::net::transport::DnsFailureKind as K;
+        let long = "x".repeat(MAX_EVENT_STRING * 2);
+        for sent in [
+            K::NotFound,
+            K::NoAddresses,
+            K::Blocked,
+            K::Timeout,
+            K::Refused,
+            K::Misconfigured,
+            K::Other,
+        ] {
+            match across(&NetEvent::DnsFailed {
+                host: long.clone(),
+                elapsed: std::time::Duration::from_micros(1500),
+                kind: sent,
+                message: long.clone(),
+            }) {
+                Some(NetEvent::DnsFailed {
+                    host,
+                    elapsed,
+                    kind,
+                    message,
+                }) => {
+                    assert_eq!((kind, elapsed), (sent, std::time::Duration::from_micros(1500)));
+                    assert_eq!((host.len(), message.len()), (MAX_EVENT_STRING, MAX_EVENT_STRING));
+                }
+                other => panic!("not a failed lookup: {other:?}"),
             }
         }
     }

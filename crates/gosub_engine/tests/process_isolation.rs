@@ -643,6 +643,19 @@ fn the_engine_caches_lookups_only_for_zones_with_the_dns_cache() {
     expect_ok(&["engine-dns-cache", "in-process"]);
 }
 
+/// With the network process on, the embedder hears where each DNS answer came from and why a
+/// lookup failed, and a navigation fails with that reason.
+#[test]
+fn the_network_process_reports_its_dns_lookups() {
+    expect_ok(&["engine-dns-report", "net"]);
+}
+
+/// The same in process.
+#[test]
+fn the_engine_reports_its_dns_lookups() {
+    expect_ok(&["engine-dns-report", "in-process"]);
+}
+
 /// A `dns.*` change made while the engine starts, before the I/O thread listens for changes,
 /// is not lost.
 #[cfg(feature = "gopher")]
