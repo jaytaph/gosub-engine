@@ -4721,16 +4721,16 @@ pub(crate) mod tests {
             );
         }
 
-        /// What is in a disabled button still does what a click on it does: only the button is
-        /// disabled.
+        /// A link in a disabled button is followed: only the button is disabled. A link around it
+        /// is not, whatever in the button was clicked.
         #[test]
         fn a_click_by_the_user_follows_a_link_in_a_disabled_button() {
             let mut host = lending_host();
             let mut doc = parse(
                 "<button disabled><a href='/x'><span id=in>x</span></a><b id=text>y</b></button>\
-                 <a href='/y'><button disabled><i id=out>z</i></button></a>",
+                 <a href='/y'><button disabled><i id=out>z</i><label id=label>l</label></button></a>",
             );
-            for (target, done) in [("in", true), ("text", false), ("out", false)] {
+            for (target, done) in [("in", true), ("text", false), ("out", false), ("label", false)] {
                 let click = MouseInput {
                     kind: "click",
                     target: doc.node_by_dom_id_in(NodeId::root(), &target.into()).unwrap(),
