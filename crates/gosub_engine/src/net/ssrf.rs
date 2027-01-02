@@ -84,10 +84,18 @@ pub fn classify_ip(ip: IpAddr) -> Option<(AddressSpace, &'static str)> {
                 Some((Local, "IPv6 unique-local (fc00::/7)"))
             } else if seg[0] & 0xffc0 == 0xfe80 {
                 Some((Local, "IPv6 link-local (fe80::/10)"))
+            } else if seg[0] & 0xffc0 == 0xfec0 {
+                // Site-local was retired by RFC 3879, yet hosts are still
+                // numbered from it: it is private space like unique-local.
+                Some((Local, "IPv6 site-local (fec0::/10)"))
             } else if v6.is_multicast() {
                 Some((Local, "IPv6 multicast"))
             } else if seg[0] == 0x64 && seg[1] == 0xff9b && seg[2..6] == [0, 0, 0, 0] {
                 // NAT64 (64:ff9b::/96): what gets reached is the embedded IPv4.
+                blocked_v4(embedded_v4(seg))
+            } else if seg[..6] == [0, 0, 0, 0, 0xffff, 0] {
+                // IPv4-translated (::ffff:0:a.b.c.d, SIIT): like NAT64, a
+                // translator hands the packet to the embedded IPv4 host.
                 blocked_v4(embedded_v4(seg))
             } else if seg[..6] == [0, 0, 0, 0, 0, 0] {
                 // Deprecated IPv4-compatible (::a.b.c.d): same reach as the
@@ -104,8 +112,8 @@ pub fn classify_ip(ip: IpAddr) -> Option<(AddressSpace, &'static str)> {
     }
 }
 
-/// The IPv4 address in the low 32 bits of an IPv6 address (NAT64 and
-/// IPv4-compatible embeddings).
+/// The IPv4 address in the low 32 bits of an IPv6 address (NAT64,
+/// IPv4-translated and IPv4-compatible embeddings).
 fn embedded_v4(seg: [u16; 8]) -> Ipv4Addr {
     Ipv4Addr::new((seg[6] >> 8) as u8, seg[6] as u8, (seg[7] >> 8) as u8, seg[7] as u8)
 }
@@ -457,6 +465,9 @@ mod tests {
             "http://[::ffff:169.254.169.254]/",
             "http://[fc00::1]/",
             "http://[fe80::1]/",
+            // Site-local: the first and the last address block of fec0::/10.
+            "http://[fec0::1]/",
+            "http://[feff:ffff::1]/",
             // Multicast, class E, and the special-purpose IPv4 registry blocks.
             "http://224.0.0.1/",
             "http://239.255.255.250/",
@@ -468,9 +479,12 @@ mod tests {
             "http://192.0.2.1/",
             "http://198.51.100.7/",
             "http://203.0.113.9/",
-            // IPv6 embeddings that reach internal IPv4: NAT64, IPv4-compatible, 6to4.
+            // IPv6 embeddings that reach internal IPv4: NAT64, IPv4-translated,
+            // IPv4-compatible, 6to4.
             "http://[64:ff9b::7f00:1]/",
             "http://[64:ff9b::a00:1]/",
+            "http://[::ffff:0:127.0.0.1]/",
+            "http://[::ffff:0:a00:1]/",
             "http://[::127.0.0.1]/",
             "http://[2002:c0a8:0101::]/",
             "http://[2002:7f00:0001::]/",
@@ -497,6 +511,7 @@ mod tests {
             "http://198.20.0.1/",    // just outside benchmarking 198.18/15
             "http://[2606:2800:220:1::1]/",
             "http://[64:ff9b::808:808]/",  // NAT64 embedding a public v4 (8.8.8.8)
+            "http://[::ffff:0:808:808]/",  // IPv4-translated embedding a public v4
             "http://[2002:5db8:d822::1]/", // 6to4 embedding a public v4
         ] {
             assert_eq!(literal_verdict(&url(u), AddressSpace::Public), None, "should allow {u}");
@@ -542,6 +557,7 @@ mod tests {
             "[::]",
             "[::ffff:127.0.0.1]",
             "[64:ff9b::7f00:1]",
+            "[::ffff:0:127.0.0.1]",
             "[::127.0.0.1]",
             "[2002:7f00:0001::]",
         ] {
@@ -555,6 +571,7 @@ mod tests {
             "100.64.0.1",
             "[fc00::1]",
             "[fe80::1]",
+            "[fec0::1]",
             "[::ffff:192.168.1.1]",
             "[2002:c0a8:0101::]",
         ] {
@@ -585,6 +602,7 @@ mod tests {
             "http://192.168.1.1/",
             "http://169.254.169.254/",
             "http://[fc00::1]/",
+            "http://[fec0::1]/",
         ] {
             assert!(refused(u, Public), "{u} from a public document");
             assert!(!refused(u, Local), "{u} from a local document");
