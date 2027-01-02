@@ -3797,21 +3797,26 @@ impl RemotePass {
 }
 
 /// When the page in the renderer wants to be woken, with the [`BrowsingContext::remote_epoch`]
-/// it said so under. Noted by whoever holds the renderer: a pass, a script, a full render.
+/// it said so under. Noted by whoever holds the renderer: a pass, a script, a full render. One
+/// for a page that was left may end after the new page's first, and changes nothing then.
 #[cfg(all(feature = "process-isolation", target_os = "linux"))]
 #[derive(Clone, Default)]
-struct RemoteWake(Arc<parking_lot::Mutex<Option<(u64, std::time::Instant)>>>);
+struct RemoteWake(Arc<parking_lot::Mutex<(u64, Option<std::time::Instant>)>>);
 
 #[cfg(all(feature = "process-isolation", target_os = "linux"))]
 impl RemoteWake {
     fn note(&self, epoch: u64, wake_in: Option<u32>) {
         let at = wake_in.map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms.into()));
-        *self.0.lock() = at.map(|at| (epoch, at));
+        let mut noted = self.0.lock();
+        if epoch >= noted.0 {
+            *noted = (epoch, at);
+        }
     }
 
     /// When the page of `epoch` wants to be woken.
     fn at(&self, epoch: u64) -> Option<std::time::Instant> {
-        self.0.lock().filter(|(of, _)| *of == epoch).map(|(_, at)| at)
+        let (of, at) = *self.0.lock();
+        at.filter(|_| of == epoch)
     }
 }
 
@@ -4753,8 +4758,14 @@ mod tests {
             ctx.remote_not_woken = Some(ctx.remote_document);
             assert!(!ctx.remote_page_ticks(), "its renderer ended in a timer");
             ctx.remote_not_woken = None;
-            ctx.remote_epoch.fetch_add(1, Ordering::AcqRel);
+            let left = ctx.remote_epoch.fetch_add(1, Ordering::AcqRel);
             assert!(!ctx.remote_page_ticks());
+            // a pass over the page that was left ends after the new page's first
+            ctx.remote_wake.note(ctx.remote_epoch(), Some(0));
+            for wake_in in [None, Some(0)] {
+                ctx.remote_wake.note(left, wake_in);
+                assert!(ctx.remote_page_ticks(), "{wake_in:?}");
+            }
         }
 
         /// A page its renderer lost is not woken until it is rendered again, whatever the answer
