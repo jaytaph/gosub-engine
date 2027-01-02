@@ -36,6 +36,10 @@ const REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120
 /// page's listeners take does not count. Re-armed over [`REQUEST_DEADLINE`].
 const INPUT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The longest one may run with its listeners: less than the broker waits for an answer.
+const INPUT_IN_ALL: std::time::Duration = std::time::Duration::from_secs(30);
+const _: () = assert!(INPUT_IN_ALL.as_secs() < crate::fork_server::client::RESIDENT_REPLY_TIMEOUT.as_secs());
+
 /// This renderer's `ps` name: `renderer-<6 hex>`, drawn once per process.
 /// Deliberately not the site or tab: the process list is visible to every
 /// user on the machine, and what a renderer renders is not their business.
@@ -78,7 +82,7 @@ pub fn serve<C: RenderConfiguration>(
     // one document's answer for a URL is not another's.
     let mut partition: Option<u64> = None;
     let reports = Arc::new(Mutex::new(Reports::default()));
-    let deadlines = Arc::new(Mutex::new(request_deadlines(REQUEST_DEADLINE)));
+    let deadlines = Arc::new(Mutex::new(request_deadlines(REQUEST_DEADLINE, REQUEST_DEADLINE)));
     loop {
         let request = link.lock().recv::<ToRenderer>();
         let request = match request {
@@ -91,7 +95,7 @@ pub fn serve<C: RenderConfiguration>(
         if gosub_sandbox::arm_deadline(REQUEST_DEADLINE).is_err() {
             gosub_sandbox::exit_now(1);
         }
-        *deadlines.lock() = request_deadlines(REQUEST_DEADLINE);
+        *deadlines.lock() = request_deadlines(REQUEST_DEADLINE, REQUEST_DEADLINE);
         match request {
             ToRenderer::Shutdown => gosub_sandbox::exit_now(0),
             ToRenderer::CrashForTest => gosub_sandbox::exit_now(139),
@@ -298,13 +302,13 @@ fn no_page() -> (renderer::RenderPass, Vec<HitRegion>, Vec<Effect>) {
     (pass, Vec::new(), Vec::new())
 }
 
-/// A request that begins now and may take `own` besides its scripts.
-fn request_deadlines(own: std::time::Duration) -> Deadlines {
-    Deadlines::new(std::time::Instant::now(), own, REQUEST_DEADLINE)
+/// A request that begins now and may take `own` besides its scripts, `in_all` with them.
+fn request_deadlines(own: std::time::Duration, in_all: std::time::Duration) -> Deadlines {
+    Deadlines::new(std::time::Instant::now(), own, in_all)
 }
 
 fn arm_input_deadline(deadlines: &Mutex<Deadlines>) {
-    *deadlines.lock() = request_deadlines(INPUT_DEADLINE);
+    *deadlines.lock() = request_deadlines(INPUT_DEADLINE, INPUT_IN_ALL);
     if gosub_sandbox::arm_deadline(INPUT_DEADLINE).is_err() {
         gosub_sandbox::exit_now(1);
     }

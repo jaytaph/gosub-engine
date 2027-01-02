@@ -51,7 +51,7 @@ pub(crate) const RENDER_GAP: Duration = Duration::from_secs(30);
 /// page's layout alone runs two-digit seconds today - the timeout is for a
 /// *wedged* renderer, and declaring a merely slow one dead kills it for
 /// nothing (the abandoned link reads as EOF in the child).
-const RESIDENT_REPLY_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const RESIDENT_REPLY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Bounds on one render exchange, so a renderer cannot hold the tab thread
 /// or fill the broker's memory by talking forever. Generous: a heavy page
