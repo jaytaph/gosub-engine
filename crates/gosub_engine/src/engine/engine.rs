@@ -11099,8 +11099,8 @@ mod tests {
         })
         .await
         .expect("send script");
-        // time for the second script to be posted, while the first is held
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // the second script is posted by then, and the first still held
+        worker_caught_up(&tab, engine.subscribe_events()).await;
         test_gate::open(GATE);
 
         let mut seen = Vec::new();
