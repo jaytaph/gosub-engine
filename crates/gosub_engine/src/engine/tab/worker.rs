@@ -132,84 +132,85 @@ enum HtmlSource {
     Spooled(crate::net::Spool),
 }
 
-/// Stream a response body to `file`, the open file at `path`, emitting `DownloadProgress`
-/// roughly every 256 KiB. Returns the size once the file is fully written.
-#[allow(clippy::too_many_arguments)]
-async fn stream_to_file(
+/// The body of a download.
+enum DownloadBody {
+    Stream {
+        total_bytes: Option<u64>,
+        reader: std::pin::Pin<Box<dyn tokio::io::AsyncRead + Send>>,
+    },
+    Whole(bytes::Bytes),
+}
+
+/// Make the file of a download at `path`, or empty the one there. Anything else there is refused:
+/// opening a pipe waits for a reader, which may never come, and a cancel waits for this to end.
+async fn make_download_file(path: &std::path::Path) -> std::io::Result<tokio::fs::File> {
+    // For the test of a file that takes long to make.
+    #[cfg(test)]
+    if path.extension().is_some_and(|ext| ext == "slow") {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    }
+    if tokio::fs::metadata(path).await.is_ok_and(|there| !there.is_file()) {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    tokio::fs::File::create(path).await
+}
+
+/// Write `body` to `file`, the open file at `path`, emitting `DownloadProgress` roughly every
+/// 256 KiB. Returns the size once the file is fully written.
+async fn write_download(
     id: crate::engine::events::DownloadId,
     tab_id: TabId,
     event_tx: &crate::engine::types::EventChannel,
-    total_bytes: Option<u64>,
-    peek_buf: crate::engine::types::PeekBuf,
-    shared: Arc<crate::net::SharedBody>,
+    body: DownloadBody,
     path: &std::path::Path,
     file: &mut tokio::fs::File,
 ) -> anyhow::Result<u64> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const REPORT_EVERY: u64 = 256 * 1024;
-    // Lossless: the body waits for the disk rather than dropping this reader.
-    let mut reader = crate::net::SharedBody::combined_reader_lossless(peek_buf, shared);
+    let progress = |received_bytes, total_bytes| {
+        let _ = event_tx.send(EngineEvent::DownloadProgress {
+            tab_id,
+            id,
+            received_bytes,
+            total_bytes,
+        });
+    };
     let mut received: u64 = 0;
-    let mut last_reported: u64 = 0;
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = reader.read(&mut buf).await.context("read body")?;
-        if n == 0 {
-            break;
+    match body {
+        DownloadBody::Stream {
+            total_bytes,
+            mut reader,
+        } => {
+            let mut last_reported: u64 = 0;
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = reader.read(&mut buf).await.context("read body")?;
+                if n == 0 {
+                    break;
+                }
+                file.write_all(&buf[..n])
+                    .await
+                    .with_context(|| format!("write {}", path.display()))?;
+                received += n as u64;
+                if received - last_reported >= REPORT_EVERY {
+                    last_reported = received;
+                    progress(received, total_bytes);
+                }
+            }
         }
-        file.write_all(&buf[..n])
-            .await
-            .with_context(|| format!("write {}", path.display()))?;
-        received += n as u64;
-        if received - last_reported >= REPORT_EVERY {
-            last_reported = received;
-            let _ = event_tx.send(EngineEvent::DownloadProgress {
-                tab_id,
-                id,
-                received_bytes: received,
-                total_bytes,
-            });
+        DownloadBody::Whole(body) => {
+            // The body is complete, so progress is a single report (keeps the shell's event
+            // sequence uniform with a streaming future).
+            received = body.len() as u64;
+            progress(received, Some(received));
+            file.write_all(&body)
+                .await
+                .with_context(|| format!("write {}", path.display()))?;
         }
     }
     file.flush().await.context("flush")?;
     Ok(received)
-}
-
-/// Write a fetched body to `file`, the open file at `path`, and return its size.
-async fn write_download(
-    id: crate::engine::events::DownloadId,
-    tab_id: TabId,
-    event_tx: &crate::engine::types::EventChannel,
-    result: FetchResult,
-    path: &std::path::Path,
-    file: &mut tokio::fs::File,
-) -> anyhow::Result<u64> {
-    use tokio::io::AsyncWriteExt;
-
-    match result {
-        FetchResult::Stream { meta, peek_buf, shared } => {
-            stream_to_file(id, tab_id, event_tx, meta.content_length, peek_buf, shared, path, file).await
-        }
-        FetchResult::Buffered { body, .. } => {
-            // Buffered mode: the body is complete, so progress is a single report
-            // (keeps the shell's event sequence uniform with a streaming future).
-            let size = body.len() as u64;
-            let _ = event_tx.send(EngineEvent::DownloadProgress {
-                tab_id,
-                id,
-                received_bytes: size,
-                total_bytes: Some(size),
-            });
-            file.write_all(&body)
-                .await
-                .with_context(|| format!("write {}", path.display()))?;
-            file.flush().await.context("flush")?;
-            Ok(size)
-        }
-        // Not reached: the caller returns on it, before the file is made.
-        FetchResult::Error(e) => Err(anyhow!("{e}")),
-    }
 }
 
 /// Minimal scope guard: runs `f` on drop. Used where a task must clean up on every exit
@@ -1857,17 +1858,29 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 if meta.status != 200 {
                     return Err(anyhow!("HTTP {} {}", meta.status, meta.status_text));
                 }
+                let body = match result {
+                    // Before the file is made, which may take a while: another download can share
+                    // this body, and its start is not kept for a reader that comes late. Lossless:
+                    // the body waits for the disk rather than dropping this reader.
+                    FetchResult::Stream { meta, peek_buf, shared } => DownloadBody::Stream {
+                        total_bytes: meta.content_length,
+                        reader: crate::net::SharedBody::combined_reader_lossless(peek_buf, shared),
+                    },
+                    FetchResult::Buffered { body, .. } => DownloadBody::Whole(body),
+                    // Not reached: returned on above.
+                    FetchResult::Error(e) => return Err(anyhow!("{e}")),
+                };
 
                 // Not stopped by a cancel: the file is made on a blocking thread, which goes on
                 // when this future is dropped, and could make it after a cancel removed it.
-                let mut file = tokio::fs::File::create(&target_path)
+                let mut file = make_download_file(&target_path)
                     .await
                     .with_context(|| format!("create {}", target_path.display()))?;
                 created = true;
                 tokio::select! {
                     biased;
                     _ = cancelled.cancelled() => Err(anyhow!("cancelled")),
-                    written = write_download(id, tab_id, &event_tx, result, &target_path, &mut file) => written,
+                    written = write_download(id, tab_id, &event_tx, body, &target_path, &mut file) => written,
                 }
             }
             .await;

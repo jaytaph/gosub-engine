@@ -3408,6 +3408,149 @@ mod tests {
         );
     }
 
+    /// A pipe at `path`. Making a file there waits until something reads from the pipe.
+    #[cfg(unix)]
+    fn make_pipe(path: &std::path::Path) {
+        let made = std::process::Command::new("mkfifo").arg(path).status().expect("mkfifo");
+        assert!(made.success());
+    }
+
+    /// A save to a pipe no one reads does not wait for a reader, which a cancel could not end: it
+    /// fails, and the pipe stays.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_save_to_a_pipe_fails_at_once() {
+        use crate::events::{DownloadId, TabCommand};
+
+        let port = held_download_server().await;
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        security_after(&tab, &mut events, format!("http://127.0.0.1:{port}/page")).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pipe = dir.path().join("pipe");
+        make_pipe(&pipe);
+        tab.send(TabCommand::StartDownload {
+            id: DownloadId(1),
+            url: format!("http://127.0.0.1:{port}/held.bin"),
+            target_path: pipe.clone(),
+            offer: None,
+        })
+        .await
+        .expect("start download");
+        let ended = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Ok(
+                        event @ (EngineEvent::DownloadCancelled { .. }
+                        | EngineEvent::DownloadFailed { .. }
+                        | EngineEvent::DownloadFinished { .. }),
+                    ) => return Some(event),
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return None,
+                }
+            }
+        })
+        .await;
+
+        // Lets go of a thread that does wait for a reader, or a failing test does not end.
+        let reader = std::fs::OpenOptions::new().read(true).write(true).open(&pipe);
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+        drop(reader);
+        assert!(
+            matches!(&ended, Ok(Some(EngineEvent::DownloadFailed { error, .. })) if error.contains("not a regular file")),
+            "ended with {ended:?}"
+        );
+        assert!(pipe.exists());
+    }
+
+    /// Two saves of one link share its body. One whose file takes long to make still gets all of
+    /// it, also when the other could have read more than is kept of the start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_save_slow_to_make_its_file_gets_the_whole_shared_body() {
+        use crate::events::{DownloadId, TabCommand};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const SIZE: usize = 16 * 1024 * 1024;
+        const { assert!(SIZE > 2 * gosub_sonar::DEFAULT_REPLAY_LIMIT) };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&fetches);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let counted = Arc::clone(&counted);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let (kind, body) = if buf[..n].starts_with(b"GET /big.bin ") {
+                        counted.fetch_add(1, Ordering::Relaxed);
+                        // both saves have asked for it by then
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        ("application/octet-stream", vec![5u8; SIZE])
+                    } else {
+                        ("text/html", b"<html><body>page</body></html>".to_vec())
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                });
+            }
+        });
+
+        let mut engine = engine_with_max_zones(1);
+        let mut events = engine.subscribe_events();
+        let _join = tokio::spawn(engine.start().expect("start"));
+        let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+        let tab = zone.tab_builder().create().await.expect("tab");
+        security_after(&tab, &mut events, format!("http://127.0.0.1:{port}/page")).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        // the worker takes long to make a file of this name
+        let (file, slow) = (dir.path().join("big.bin"), dir.path().join("big.slow"));
+        for (n, target) in [(1, &file), (2, &slow)] {
+            tab.send(TabCommand::StartDownload {
+                id: DownloadId(n),
+                url: format!("http://127.0.0.1:{port}/big.bin"),
+                target_path: target.clone(),
+                offer: None,
+            })
+            .await
+            .expect("start download");
+        }
+        let mut ended = Vec::new();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while ended.len() < 2 {
+                match events.recv().await {
+                    Ok(EngineEvent::DownloadFinished { id, received_bytes, .. }) => {
+                        ended.push((id.0, Ok(received_bytes)));
+                    }
+                    Ok(EngineEvent::DownloadFailed { id, error, .. }) => ended.push((id.0, Err(error))),
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(e) => panic!("event stream closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("a save did not end");
+        ended.sort_by_key(|(id, _)| *id);
+        assert_eq!(fetches.load(Ordering::Relaxed), 1, "the saves must share one fetch");
+        assert_eq!(ended, [(1, Ok(SIZE as u64)), (2, Ok(SIZE as u64))]);
+        assert_eq!(std::fs::metadata(&slow).unwrap().len(), SIZE as u64);
+
+        engine.close_zone(zone).await;
+        engine.shutdown().await.expect("shutdown");
+    }
+
     /// A link on a `file:` page, whose body comes in one piece: it reports progress and is
     /// saved whole, and a target that cannot be made fails with the reason.
     #[tokio::test]
@@ -3428,6 +3571,8 @@ mod tests {
         security_after(&tab, &mut events, file_url("page.html")).await;
 
         let saved = dir.path().join("saved.bin");
+        // an older, longer file there is replaced
+        std::fs::write(&saved, vec![1u8; 400 * 1024]).unwrap();
         let bad = dir.path().join("missing").join("saved.bin");
         for (n, target) in [(1, &saved), (2, &bad)] {
             tab.send(TabCommand::StartDownload {
