@@ -48,7 +48,7 @@ The parser writes into the document directly through the `Document` trait (creat
 
 The crate vendors the WHATWG **html5lib-tests** suite (`tests/data/html5lib-tests/`) and runs two of its suites:
 
--   **tree-construction**: `testing/tree_construction/` parses the `.dat` fixture format (input / expected errors / expected tree), runs the full parser, serializes the resulting DOM with `TreeOutputGenerator`, and diffs it line-by-line against the expected tree. Script-on/script-off variants are honoured; a small `DISABLED_CASES` list tracks known failures.
+-   **tree-construction**: `testing/tree_construction/` parses the `.dat` fixture format (input / expected errors / expected tree), runs the full parser, serializes the resulting DOM with `TreeOutputGenerator`, and diffs it line-by-line against the expected tree. Script-on/script-off variants are honoured.
 -   **tokenizer**: `testing/tokenizer.rs` drives the tokenizer against the JSON token fixtures, including tests that must start in a specific tokenizer state.
 
 The `testing` module is explicitly allowed to panic/unwrap (see `lib.rs`) — it is test infrastructure, where failing loudly on a malformed fixture is the right behaviour.

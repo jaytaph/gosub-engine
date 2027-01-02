@@ -2035,6 +2035,21 @@ mod test {
         assert!(tokenizer.stream.eof());
     }
 
+    /// Columns are UTF-16 units: the emoji is two of them.
+    #[test]
+    fn location_after_a_character_above_the_bmp() {
+        let mut stream = ByteStream::from_str("\u{1f600} a", Encoding::UTF8);
+        let mut tokenizer = Tokenizer::new(&mut stream, Location::default());
+
+        for token in [
+            Token::new_ident("\u{1f600}", Location::new(1, 1, 0)),
+            Token::new(TokenType::Whitespace(' '), Location::new(1, 3, 4)),
+            Token::new_ident("a", Location::new(1, 4, 5)),
+        ] {
+            assert_eq!(tokenizer.consume_token(), token);
+        }
+    }
+
     #[test]
     fn location_multiline() {
         let mut stream = ByteStream::from_str(

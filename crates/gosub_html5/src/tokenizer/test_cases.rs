@@ -1,36 +1,5 @@
 use crate::testing::tokenizer::{self, FixtureFile};
-use lazy_static::lazy_static;
-use std::collections::HashSet;
 use test_case::test_case;
-
-const DISABLED_CASES: &[&str] = &[
-    // TODO: Handle UTF-16 high and low private surrogate characters
-    // https://www.compart.com/en/unicode/U+DBC0
-    // https://www.compart.com/en/unicode/U+DC00
-    ";\\uDBC0\\uDC00",
-    "<!-- -\\uDBC0\\uDC00",
-    "<!-- \\uDBC0\\uDC00",
-    "<!----\\uDBC0\\uDC00",
-    "<!---\\uDBC0\\uDC00",
-    "<!--\\uDBC0\\uDC00",
-    "<!DOCTYPE a PUBLIC\"\\uDBC0\\uDC00",
-    "<!DOCTYPE a PUBLIC'\\uDBC0\\uDC00",
-    "<!DOCTYPE a SYSTEM\"\\uDBC0\\uDC00",
-    "<!DOCTYPE a SYSTEM'\\uDBC0\\uDC00",
-    "<!DOCTYPE a\\uDBC0\\uDC00",
-    "<!DOCTYPE \\uDBC0\\uDC00",
-    "<!DOCTYPEa PUBLIC\"\\uDBC0\\uDC00",
-    "<!DOCTYPEa PUBLIC'\\uDBC0\\uDC00",
-    "<!DOCTYPEa SYSTEM\"\\uDBC0\\uDC00",
-    "<!DOCTYPEa SYSTEM'\\uDBC0\\uDC00",
-    "<!DOCTYPEa\\uDBC0\\uDC00",
-    "<!DOCTYPE\\uDBC0\\uDC00",
-    "\\uDBC0\\uDC00",
-];
-
-lazy_static! {
-    static ref DISABLED: HashSet<String> = DISABLED_CASES.iter().map(|s| (*s).to_string()).collect::<HashSet<_>>();
-}
 
 #[test_case("contentModelFlags.test")]
 #[test_case("domjs.test")]
@@ -55,11 +24,6 @@ fn tokenization(filename: &str) {
     };
 
     for test in tests {
-        if DISABLED.contains(&test.description) {
-            // Check that we don't panic
-            test.tokenize();
-            continue;
-        }
         test.assert_valid();
     }
 }

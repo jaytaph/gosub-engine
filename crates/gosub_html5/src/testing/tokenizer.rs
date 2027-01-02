@@ -256,18 +256,6 @@ impl TestSpec {
         }
     }
 
-    /// Run through the parsing without making assertions, for use in benchmarking and in order to
-    /// disclose any panics that might happen
-    pub fn tokenize(&self) {
-        for mut builder in self.builders() {
-            let mut tokenizer = builder.build();
-
-            for _ in &self.output {
-                tokenizer.next_token(ParserData::default()).unwrap();
-            }
-        }
-    }
-
     fn assert_error(&self, tokenizer: &Tokenizer, expected: &TokenError) {
         // Iterate all generated errors to see if we have an exact match
         for actual in tokenizer.get_error_logger().get_errors() {

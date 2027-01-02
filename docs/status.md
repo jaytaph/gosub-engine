@@ -25,8 +25,8 @@ The arena DOM behind it is what the rest of the engine reads.
 
 **Not yet.** The parser is one-shot: it takes a complete byte stream and returns a document.
 There is no incremental or push-driven mode, so a caller cannot feed it chunks as they arrive
-off the network. `document.write` is not implemented. UTF-16 private-use surrogates are not
-handled. The html5lib suite parses whole documents, so it covers none of this.
+off the network. `document.write` is not implemented. The html5lib suite parses whole documents,
+so it covers none of this.
 
 
 ## CSS - `gosub_css3`

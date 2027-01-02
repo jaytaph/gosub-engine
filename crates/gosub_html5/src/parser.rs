@@ -270,7 +270,7 @@ fn location_after(location: Location, text: &str) -> Location {
             location.line += 1;
             location.column = 1;
         } else {
-            location.column += 1;
+            location.column += ch.len_utf16();
         }
         location.offset += ch.len_utf8();
     }
@@ -1099,6 +1099,11 @@ mod test {
         assert_eq!(
             locations(parser.split_mixed_token_null("ab\0\0c", Location::new(1, 4, 3), &[])),
             vec![piece("ab", 1, 4, 3), piece("\0\0", 1, 6, 5), piece("c", 1, 8, 7)]
+        );
+        // The emoji is two columns
+        assert_eq!(
+            locations(parser.split_mixed_token_null("\u{1f600}\0c", Location::new(1, 4, 3), &[])),
+            vec![piece("\u{1f600}", 1, 4, 3), piece("\0", 1, 6, 7), piece("c", 1, 7, 8)]
         );
     }
 
