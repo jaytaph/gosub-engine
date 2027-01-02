@@ -313,8 +313,8 @@ pub mod events {
         MAX_MIXED_CONTENT,
     };
     pub use crate::net::{
-        AuthChallenge, AuthTarget, BlockReason, CacheOutcome, ConnectionPeer, CorsFailure, HttpVersion, RequestChange,
-        TlsFailureKind, UpgradeReason,
+        AuthChallenge, AuthTarget, BlockReason, CacheOutcome, ConnectionPeer, CorsFailure, DnsFailureKind, DnsSource,
+        HttpVersion, RequestChange, TlsFailureKind, UpgradeReason,
     };
 }
 

@@ -1398,16 +1398,17 @@ mod policy_tests {
                 panic!("{source:?}: {result:?}");
             };
             assert!(
-                format!("{err:?}").contains("private network policy"),
+                matches!(
+                    err,
+                    gosub_sonar::NetError::Blocked {
+                        reason: gosub_sonar::net::types::BlockReason::DnsPolicy,
+                        ..
+                    }
+                ),
                 "{source:?}: {err:?}"
             );
-            // Sonar retries a GET that failed to connect, and a refusal reaches it as a
-            // connect failure: each retry is judged again.
-            let asked = dns.asked();
-            assert!(
-                !asked.is_empty() && asked.iter().all(|name| name == "a.test"),
-                "{source:?}: {asked:?}"
-            );
+            // A refusal is not retried.
+            assert_eq!(dns.asked(), ["a.test"], "{source:?}");
         }
         assert_eq!(
             hits.load(std::sync::atomic::Ordering::SeqCst),
@@ -1442,5 +1443,181 @@ mod policy_tests {
             assert!(dns.asked().is_empty(), "{host}: {:?}", dns.asked());
         }
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// The lookups of one GET of `url` through `proxy`, and the error it ended with.
+    async fn reported(
+        reach: AddressSpace,
+        dns: &Arc<dyn gosub_dns::Resolver>,
+        proxy: gosub_sonar::ProxyConfig,
+        url: &str,
+    ) -> (Vec<gosub_sonar::net::events::NetEvent>, crate::LoadError) {
+        use gosub_sonar::net::events::NetEvent;
+        let events = Arc::new(Events::default());
+        let cfg = FetcherConfig {
+            proxy,
+            connect_timeout: std::time::Duration::from_millis(500),
+            retry: None,
+            ..FetcherConfig::default()
+        };
+        let fetcher =
+            Arc::new(Fetcher::new(reach_config(&cfg, reach, dns), Arc::new(Recorded(events.clone()))).unwrap());
+        let stop = tokio_util::sync::CancellationToken::new();
+        tokio::spawn(fetcher.clone().run(stop.clone()));
+        let result = fetcher.fetch(get(url)).await;
+        stop.cancel();
+        let FetchResult::Error(error) = result else {
+            panic!("{url}: {result:?}");
+        };
+        let lookups = std::mem::take(&mut *events.0.lock())
+            .into_iter()
+            .filter(|ev| matches!(ev, NetEvent::DnsResolved { .. } | NetEvent::DnsFailed { .. }))
+            .collect();
+        (lookups, crate::LoadError::from(&error))
+    }
+
+    /// A fetch says where its address came from: asked, cached or overridden. Nothing listens on
+    /// the port, so every fetch looks the name up, and the failure is a connect failure.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fetch_reports_where_the_answer_came_from() {
+        use gosub_sonar::net::events::NetEvent;
+        let (_closed, port) = gosub_dns::test_server::closed_port().unwrap();
+        let config = gosub_dns::DnsConfig::from_settings(|key| {
+            match key {
+                "dns.mode" => "system",
+                "dns.local.enabled" => "true",
+                "dns.local.table" => "here.test=127.0.0.1",
+                "dns.cache.max_entries" => "1000",
+                _ => "",
+            }
+            .to_string()
+        });
+        let built = gosub_dns::build_over(&config, FakeDns::loopback(gosub_dns::Source::Doh));
+        for (dns, host, source, cached) in [
+            (&built.cached, "a.test", Some("doh"), false),
+            (&built.cached, "a.test", Some("doh"), true),
+            (&built.uncached, "a.test", Some("doh"), false),
+            (&built.cached, "here.test", Some("override"), false),
+            (&built.cached, "localhost", None, false),
+        ] {
+            let (lookups, error) = reported(
+                AddressSpace::Loopback,
+                dns,
+                gosub_sonar::ProxyConfig::Disabled,
+                &format!("http://{host}:{port}/"),
+            )
+            .await;
+            let [NetEvent::DnsResolved {
+                host: asked,
+                addrs,
+                source: from,
+                cached: was_cached,
+                ..
+            }] = &lookups[..]
+            else {
+                panic!("{host}: {lookups:?}");
+            };
+            assert_eq!((asked.as_str(), from.as_deref(), *was_cached), (host, source, cached));
+            assert!(addrs.iter().all(|addr| addr.ip().is_loopback()), "{host}: {addrs:?}");
+            assert!(matches!(error, crate::LoadError::Connect { .. }), "{host}: {error:?}");
+        }
+    }
+
+    /// A lookup that failed is no connect failure: the fetch says why it failed, on the event
+    /// and on its error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fetch_reports_why_its_lookup_failed() {
+        use crate::net::DnsFailureKind;
+        use gosub_dns::ResolveError as E;
+        use gosub_sonar::net::events::NetEvent;
+        let doq = gosub_dns::DnsConfig::from_settings(|key| match key {
+            "dns.mode" => "doq".to_string(),
+            _ => String::new(),
+        });
+        let failing = |error| FakeDns::failing(error) as Arc<dyn gosub_dns::Resolver>;
+        for (dns, kind, text) in [
+            (
+                gosub_dns::build(&doq).cached,
+                DnsFailureKind::Misconfigured,
+                "dns.mode: 'doq'",
+            ),
+            (failing(E::NotFound), DnsFailureKind::NotFound, "no such host"),
+            (failing(E::NoAddresses), DnsFailureKind::NoAddresses, "no addresses"),
+            (failing(E::Blocked), DnsFailureKind::Blocked, "is blocked"),
+            (failing(E::Timeout), DnsFailureKind::Timeout, "timed out"),
+            (failing(E::Upstream("gone".into())), DnsFailureKind::Other, "gone"),
+        ] {
+            let (lookups, error) = reported(
+                AddressSpace::Public,
+                &dns,
+                gosub_sonar::ProxyConfig::Disabled,
+                "http://a.test/",
+            )
+            .await;
+            let [NetEvent::DnsFailed {
+                host,
+                kind: reported,
+                message,
+                ..
+            }] = &lookups[..]
+            else {
+                panic!("{kind:?}: {lookups:?}");
+            };
+            assert_eq!((host.as_str(), DnsFailureKind::from_net(*reported)), ("a.test", kind));
+            assert!(message.contains(text), "{kind:?}: {message}");
+            let shown = error.to_string();
+            let crate::LoadError::Dns { kind: failed, message } = error else {
+                panic!("{kind:?}: {error:?}");
+            };
+            assert_eq!(failed, kind);
+            assert!(message.contains(text), "{kind:?}: {message}");
+            assert!(!shown.starts_with("could not connect"), "{shown}");
+            assert!(!shown.contains("lookup failed, lookup failed"), "{shown}");
+            assert_eq!(
+                shown.starts_with("the DNS settings cannot be used"),
+                kind == DnsFailureKind::Misconfigured,
+                "{shown}"
+            );
+        }
+
+        // Through a proxy given by name, the name that is looked up is the proxy's.
+        let proxy = gosub_sonar::ProxyConfig::Rules(vec![gosub_sonar::ProxyRule::all("http://proxy.test:9")]);
+        let (lookups, error) = reported(AddressSpace::Public, &failing(E::NotFound), proxy, "http://a.test/").await;
+        assert!(
+            matches!(&lookups[..], [NetEvent::DnsFailed { host, .. }] if host == "proxy.test"),
+            "{lookups:?}"
+        );
+        assert!(
+            matches!(
+                &error,
+                crate::LoadError::Dns { kind: DnsFailureKind::NotFound, message }
+                    if message.contains("the proxy proxy.test did not resolve")
+            ),
+            "{error:?}"
+        );
+
+        // An address the document may not reach is a refusal, and the error does not give it.
+        let dns: Arc<dyn gosub_dns::Resolver> = FakeDns::ips(&["10.0.0.5"], gosub_dns::Source::Override);
+        let (lookups, error) = reported(
+            AddressSpace::Public,
+            &dns,
+            gosub_sonar::ProxyConfig::Disabled,
+            "http://a.test/",
+        )
+        .await;
+        assert!(
+            matches!(
+                &lookups[..],
+                [NetEvent::DnsFailed { kind: gosub_sonar::net::transport::DnsFailureKind::Refused, message, .. }]
+                    if message.contains("10.0.0.5")
+            ),
+            "{lookups:?}"
+        );
+        assert_eq!(
+            error,
+            crate::LoadError::Blocked {
+                reason: crate::net::BlockReason::DnsPolicy
+            }
+        );
     }
 }

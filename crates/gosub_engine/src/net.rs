@@ -110,7 +110,8 @@ pub use decision::types::{
 /// What the network stack did to a request on the way: cache, auth, upgrades, changes, TLS, and
 /// the connection a response came over.
 pub use detail::{
-    AuthChallenge, AuthTarget, CacheOutcome, ConnectionPeer, HttpVersion, RequestChange, TlsFailureKind, UpgradeReason,
+    AuthChallenge, AuthTarget, CacheOutcome, ConnectionPeer, DnsFailureKind, DnsSource, HttpVersion, RequestChange,
+    TlsFailureKind, UpgradeReason,
 };
 /// Shared, back-pressure-aware streamed body used by fetcher and consumers.
 pub use shared_body::SharedBody;

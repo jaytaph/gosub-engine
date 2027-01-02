@@ -57,7 +57,10 @@
 // The literal parser is the one every lookup goes through (`gosub_dns::Host::parse`), so a
 // spelling this module classifies is one the resolver answers as the same address, or, when
 // only its leniency reads it, refuses.
+use crate::net::detail::DnsSource;
 pub use gosub_dns::parse_ip_literal;
+use gosub_sonar::net::dns::{DnsAnswer, DnsFailure, Lookup};
+use gosub_sonar::net::transport::DnsFailureKind;
 use gosub_sonar::{DnsError, DnsResolver, Resolving};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -211,7 +214,7 @@ pub(crate) fn name_verdict(
 /// (`ProxyVars::for_http` writes it out).
 ///
 /// gosub-sonar does not say whether a lookup is the proxy's or a page's, so
-/// [`ReachPolicy::resolve`] goes by the name, and [`url_verdict`] refuses a page that name:
+/// [`ReachPolicy`]'s `DnsResolver::lookup` goes by the name, and [`url_verdict`] refuses a page that name:
 /// the page could otherwise reach the proxy's machine where the proxy is not used for it.
 #[derive(Debug, Clone, Default)]
 pub struct ProxyNames(Arc<[gosub_dns::Name]>);
@@ -348,23 +351,62 @@ impl ReachPolicy {
 
 impl DnsResolver for ReachPolicy {
     fn resolve(&self, host: &str) -> Resolving {
+        let looking_up = DnsResolver::lookup(self, host);
+        Box::pin(async move {
+            match looking_up.await {
+                Ok(answer) => Ok(answer.addrs),
+                Err(failure) => Err(Box::new(failure) as DnsError),
+            }
+        })
+    }
+
+    fn lookup(&self, host: &str) -> Lookup {
         let host = host.to_string();
         let policy = self.clone();
         Box::pin(async move {
             if policy.proxies.looked_up_as(&host) {
                 return match policy.lookup_proxy(&host).await {
-                    Ok(answer) => Ok(answer.addrs),
-                    Err(e) => Err(DnsError::from(format!("the proxy {host} did not resolve: {e}"))),
+                    Ok(answer) => Ok(reported(answer)),
+                    Err(e) => Err(DnsFailure::new(
+                        failure_kind(&e),
+                        format!("the proxy {host} did not resolve: {e}"),
+                    )),
                 };
             }
             match policy.lookup(&host).await {
-                Ok(answer) => Ok(answer.addrs),
-                Err(Refused::Beyond { ip, category }) => Err(DnsError::from(format!(
-                    "host {host} resolves to {ip}, which is {category} (private network policy)"
-                ))),
-                Err(Refused::Unresolved(e)) => Err(DnsError::from(format!("host {host} did not resolve: {e}"))),
+                Ok(answer) => Ok(reported(answer)),
+                Err(Refused::Beyond { ip, category }) => Err(DnsFailure::new(
+                    DnsFailureKind::Refused,
+                    format!("host {host} resolves to {ip}, which is {category} (private network policy)"),
+                )),
+                Err(Refused::Unresolved(e)) => Err(DnsFailure::new(
+                    failure_kind(&e),
+                    format!("host {host} did not resolve: {e}"),
+                )),
             }
         })
+    }
+}
+
+/// `answer` as gosub-sonar takes it, with what it reports about it.
+fn reported(answer: gosub_dns::Answer) -> DnsAnswer {
+    let source = DnsSource::of(answer.source);
+    let reported = DnsAnswer::new(answer.addrs).with_cached(answer.cached);
+    match source {
+        Some(source) => reported.with_source(source.as_net()),
+        None => reported,
+    }
+}
+
+fn failure_kind(error: &gosub_dns::ResolveError) -> DnsFailureKind {
+    use gosub_dns::ResolveError as E;
+    match error {
+        E::NotFound => DnsFailureKind::NotFound,
+        E::NoAddresses => DnsFailureKind::NoAddresses,
+        E::Blocked => DnsFailureKind::Blocked,
+        E::Timeout => DnsFailureKind::Timeout,
+        E::Misconfigured(_) => DnsFailureKind::Misconfigured,
+        _ => DnsFailureKind::Other,
     }
 }
 
@@ -891,5 +933,63 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("did not resolve"), "{err}");
         assert_eq!(inner.asked(), ["a.test"]);
+    }
+
+    /// gosub-sonar hears where an answer came from and why a lookup failed. The text of a failure
+    /// stays what it was.
+    #[tokio::test]
+    async fn a_lookup_reports_its_source_and_its_failure() {
+        use gosub_dns::{ResolveError as E, Source as S};
+        use DnsFailureKind as K;
+        for (source, named) in [
+            (S::Override, Some("override")),
+            (S::Hosts, Some("hosts")),
+            (S::System, Some("system")),
+            (S::Nameserver, Some("nameserver")),
+            (S::Doh, Some("doh")),
+            (S::Dot, Some("dot")),
+        ] {
+            let inner = FakeDns::ips(&["93.184.216.34"], source);
+            let answer = DnsResolver::lookup(&policy(&inner, AddressSpace::Public), "a.test")
+                .await
+                .unwrap();
+            assert_eq!(answer.source.as_deref(), named);
+            assert!(!answer.cached);
+            assert_eq!(answer.addrs, [SocketAddr::new(ip("93.184.216.34"), 0)]);
+            let source = DnsSource::of(source);
+            assert_eq!(source, named.map(DnsSource::from_net), "{named:?} is read back");
+        }
+        let fallback = E::FallbackPending {
+            server: "dns.test".into(),
+            reason: gosub_dns::FallbackReason::Unreachable,
+        };
+        for (error, kind) in [
+            (E::NotFound, K::NotFound),
+            (E::NoAddresses, K::NoAddresses),
+            (E::Blocked, K::Blocked),
+            (E::Timeout, K::Timeout),
+            (E::Misconfigured("dns.mode: bad".into()), K::Misconfigured),
+            (E::InvalidName, K::Other),
+            (E::Upstream("refused".into()), K::Other),
+            (fallback, K::Other),
+        ] {
+            let inner = FakeDns::failing(error.clone());
+            let policy = policy(&inner, AddressSpace::Public).with_proxies(proxies("http://proxy.test:3128"));
+            for (host, text) in [
+                ("a.test", format!("host a.test did not resolve: {error}")),
+                ("proxy.test", format!("the proxy proxy.test did not resolve: {error}")),
+            ] {
+                let failure = DnsResolver::lookup(&policy, host).await.unwrap_err();
+                assert_eq!(failure.kind, kind, "{host}: {error:?}");
+                assert_eq!(failure.to_string(), text);
+                assert_eq!(policy.resolve(host).await.unwrap_err().to_string(), text);
+            }
+        }
+        let inner = FakeDns::loopback(S::System);
+        let failure = DnsResolver::lookup(&policy(&inner, AddressSpace::Public), "a.test")
+            .await
+            .unwrap_err();
+        assert_eq!(failure.kind, K::Refused);
+        assert!(failure.to_string().contains("private network policy"), "{failure}");
     }
 }

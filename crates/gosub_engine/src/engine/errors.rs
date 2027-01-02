@@ -1,5 +1,5 @@
 use crate::net::types::NetError;
-use crate::net::{BlockReason, TlsFailureKind};
+use crate::net::{BlockReason, DnsFailureKind, TlsFailureKind};
 use gosub_sonar::TransportErrorKind;
 /// Public engine errors available for the outside world
 #[derive(Debug, thiserror::Error)]
@@ -92,8 +92,9 @@ pub enum NavigationError {
 /// Match on the variant to decide what to show and whether retrying could help;
 /// [`Display`](std::fmt::Display) gives the message to show. Derived from the network
 /// stack's own typed error rather than by reading its message, so it says only what is
-/// known: a name that did not resolve and a server that refused the connection both arrive
-/// as [`Connect`](Self::Connect), because the client does not separate them.
+/// known: a gopher, finger or gemini host that did not resolve arrives as
+/// [`Transfer`](Self::Transfer), or as [`Timeout`](Self::Timeout) when the lookup timed out.
+/// A navigation to one with the network process on gets [`Other`](Self::Other) for both.
 ///
 /// `#[non_exhaustive]`: whatever the network stack learns to tell apart next lands as a
 /// new variant without a breaking change.
@@ -111,9 +112,19 @@ pub enum LoadError {
         /// What was wrong with it.
         message: String,
     },
-    /// No connection was established: the name did not resolve, or nothing accepted it.
+    /// No connection was established: nothing accepted it.
     Connect {
         /// The underlying failure, as reported.
+        message: String,
+    },
+    /// The host, or the proxy the request goes through, did not resolve, so there was nothing to
+    /// connect to. `kind` says why; [`DnsFailureKind::Misconfigured`] is a problem with the DNS
+    /// settings, not with the network or the site. A name that resolved to an address the
+    /// document may not reach is [`Blocked`](Self::Blocked) instead.
+    Dns {
+        /// Why the lookup failed.
+        kind: DnsFailureKind,
+        /// The underlying failure, as reported. It names the host, and the setting that is wrong.
         message: String,
     },
     /// The TLS handshake failed: an expired, untrusted or mismatched certificate, or a
@@ -193,6 +204,15 @@ impl std::fmt::Display for LoadError {
             LoadError::Blocked { reason } => write!(f, "{reason}"),
             LoadError::InvalidUrl { message } => write!(f, "invalid URL: {message}"),
             LoadError::Connect { message } => write!(f, "could not connect: {message}"),
+            LoadError::Dns {
+                kind: DnsFailureKind::Misconfigured,
+                message,
+            } => write!(f, "the DNS settings cannot be used: {message}"),
+            LoadError::Dns {
+                kind: DnsFailureKind::Other,
+                message,
+            } => write!(f, "DNS lookup failed: {message}"),
+            LoadError::Dns { kind, message } => write!(f, "DNS lookup failed, {kind}: {message}"),
             LoadError::Tls {
                 kind, host, message, ..
             } => {
@@ -239,6 +259,10 @@ impl LoadError {
             Blocked { reason } => Blocked { reason },
             InvalidUrl { message } => InvalidUrl { message: f(message) },
             Connect { message } => Connect { message: f(message) },
+            Dns { kind, message } => Dns {
+                kind,
+                message: f(message),
+            },
             Tls {
                 kind,
                 host,
@@ -290,6 +314,12 @@ impl From<&NetError> for LoadError {
             // when the problem is the address.
             NetError::Transport(t) => {
                 let message = t.message.clone();
+                if let Some(kind) = t.dns {
+                    return LoadError::Dns {
+                        kind: DnsFailureKind::from_net(kind),
+                        message,
+                    };
+                }
                 match t.kind {
                     TransportErrorKind::Connect => LoadError::Connect { message },
                     TransportErrorKind::Timeout => LoadError::Timeout { message },

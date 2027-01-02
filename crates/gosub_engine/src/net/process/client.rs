@@ -13,6 +13,7 @@ use crate::net::protocols::known_hosts::RequestPins;
 use crate::net::ssrf::AddressSpace;
 use crate::net::types::NetError;
 use gosub_ipc::{Endpoint, EndpointTx};
+use gosub_sonar::{TransportError, TransportErrorKind};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -254,7 +255,9 @@ impl ReportedRequest {
         match event.into_net(self.preview_cap) {
             Some(event) => self.inner.on_event(event),
             // The end was claimed above; nothing else will report it.
-            None if terminal => self.emit_failed("the network process reported an end the broker could not read"),
+            None if terminal => self.emit_failed(crate::engine::LoadError::Other {
+                message: "the network process reported an end the broker could not read".to_string(),
+            }),
             None => {}
         }
     }
@@ -339,27 +342,35 @@ impl ReportedRequest {
             | FetchOutcome::CertificateChanged { message, .. }
             | FetchOutcome::IdentityAsked { message, .. } => self.fail(message),
             FetchOutcome::TooLarge { max } => self.fail(&NetError::BodyTooLarge { max: *max }.to_string()),
+            FetchOutcome::NotResolved { kind, message } => self.fail_as(crate::engine::LoadError::Dns {
+                kind: *kind,
+                message: message.clone(),
+            }),
         }
     }
 
     /// End the request as failed, unless it has ended.
     fn fail(&self, message: &str) {
-        if !self.claim_end() {
-            return;
+        self.fail_as(crate::engine::LoadError::Other {
+            message: message.to_string(),
+        });
+    }
+
+    /// [`Self::fail`] with an error that is classified.
+    fn fail_as(&self, error: crate::engine::LoadError) {
+        if self.claim_end() {
+            self.emit_failed(error);
         }
-        self.emit_failed(message);
     }
 
     /// Report the failure; the caller has claimed the end.
-    fn emit_failed(&self, message: &str) {
+    fn emit_failed(&self, error: crate::engine::LoadError) {
         let Ok(url) = url::Url::parse(&self.url) else {
             return;
         };
         self.inner.on_event(crate::net::events::NetEvent::Failed {
             url,
-            error: anyhow::Error::new(crate::engine::LoadError::Other {
-                message: message.to_string(),
-            }),
+            error: anyhow::Error::new(error),
         });
     }
 
@@ -1506,7 +1517,9 @@ impl NetProcess {
                 headers,
                 ..
             } => (status_text, final_url, headers),
-            FetchOutcome::Error(message) | FetchOutcome::Failed { message, .. } => {
+            FetchOutcome::Error(message)
+            | FetchOutcome::Failed { message, .. }
+            | FetchOutcome::NotResolved { message, .. } => {
                 *message = cut_string(std::mem::take(message), MAX_EVENT_STRING);
                 return reply;
             }
@@ -1678,6 +1691,11 @@ pub fn outcome_to_result(reply: NetReply) -> Result<crate::net::types::FetchResu
         | FetchOutcome::Failed { message: e, .. }
         | FetchOutcome::CertificateChanged { message: e, .. } => return Err(net_error(e)),
         FetchOutcome::TooLarge { max } => return Err(NetError::BodyTooLarge { max }),
+        FetchOutcome::NotResolved { kind, message } => {
+            let mut error = TransportError::new(TransportErrorKind::Connect, message);
+            error.dns = Some(kind.to_net());
+            return Err(NetError::Transport(error));
+        }
         // Checked where the reply was received (`plausible_reply`).
         FetchOutcome::IdentityAsked {
             url,
@@ -1911,6 +1929,55 @@ mod tests {
             outcome_to_result(reply),
             Err(NetError::BodyTooLarge { max: 1024 })
         ));
+    }
+
+    /// A failed lookup comes back from the network process as the error the in-process fetcher
+    /// gives, with its kind, and the request's observer hears the same. The text is the child's:
+    /// it is cut.
+    #[test]
+    fn a_failed_lookup_crosses_with_its_kind() {
+        use crate::engine::LoadError;
+        use crate::net::DnsFailureKind;
+
+        #[derive(Default)]
+        struct Failure(Mutex<Option<LoadError>>);
+        impl NetObserver for Failure {
+            fn on_event(&self, event: crate::net::events::NetEvent) {
+                if let crate::net::events::NetEvent::Failed { error, .. } = event {
+                    *self.0.lock() = Some(LoadError::from(&error));
+                }
+            }
+        }
+
+        let wire = serde_json::to_vec(&FetchOutcome::NotResolved {
+            kind: DnsFailureKind::Misconfigured,
+            message: "x".repeat(MAX_EVENT_STRING * 2),
+        })
+        .unwrap();
+        let reply = NetProcess::plausible_reply(
+            NetReply {
+                outcome: serde_json::from_slice(&wire).unwrap(),
+                ring: None,
+                stream_end: None,
+                redirects: None,
+            },
+            "https://site.test/",
+            &[],
+        );
+        let is_it = |error: &LoadError| {
+            matches!(error, LoadError::Dns { kind: DnsFailureKind::Misconfigured, message }
+                if message.len() == MAX_EVENT_STRING)
+        };
+        let seen = Arc::new(Failure::default());
+        ReportedRequest::new(seen.clone(), "https://site.test/".into(), 0).finish(&reply.outcome);
+        assert!(
+            seen.0.lock().as_ref().is_some_and(is_it),
+            "the observer heard another error"
+        );
+        match outcome_to_result(reply) {
+            Err(error) => assert!(is_it(&LoadError::from(&error)), "the request got another error"),
+            Ok(_) => panic!("a failed lookup is no response"),
+        }
     }
 
     /// A reply's strings and headers are the child's: cut where cutting keeps

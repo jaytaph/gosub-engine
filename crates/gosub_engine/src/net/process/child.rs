@@ -18,6 +18,7 @@ use crate::net::types::{FetchRequest, FetchResult, NetError, RequestBody};
 use crate::zone::DnsCache;
 use gosub_ipc::Endpoint;
 use gosub_sonar::net::tls::TlsError;
+use gosub_sonar::TransportError;
 use http::Method;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -1032,8 +1033,20 @@ impl gosub_dns::AskFallback for LinkAsker {
     }
 }
 
-/// A failed request for the reply to the broker: its text, but the size limit as itself.
+/// A failed request for the reply to the broker: its text, but the size limit and a failed DNS
+/// lookup as themselves.
 fn failure(e: &NetError) -> FetchOutcome {
+    if let NetError::Transport(TransportError {
+        dns: Some(kind),
+        message,
+        ..
+    }) = e
+    {
+        return FetchOutcome::NotResolved {
+            kind: crate::net::DnsFailureKind::from_net(*kind),
+            message: message.clone(),
+        };
+    }
     match e {
         NetError::BodyTooLarge { max } => FetchOutcome::TooLarge { max: *max },
         e => FetchOutcome::Error(e.to_string()),
@@ -1404,9 +1417,23 @@ mod reply_tests {
     use crate::net::process::protocol::FetchOutcome;
     use crate::net::types::NetError;
 
-    /// The size limit goes to the broker as itself; any other failure as its text.
+    /// The size limit and a failed DNS lookup go to the broker as themselves; any other failure
+    /// as its text.
     #[test]
-    fn a_failure_goes_to_the_broker_typed_only_for_the_limit() {
+    fn a_failure_goes_to_the_broker_typed_only_for_the_limit_and_dns() {
+        use gosub_sonar::net::transport::DnsFailureKind;
+        use gosub_sonar::{TransportError, TransportErrorKind};
+
+        let mut lookup = TransportError::new(TransportErrorKind::Connect, "no such host");
+        assert!(matches!(
+            failure(&NetError::Transport(lookup.clone())),
+            FetchOutcome::Error(e) if e.contains("no such host")
+        ));
+        lookup.dns = Some(DnsFailureKind::NotFound);
+        assert!(matches!(
+            failure(&NetError::Transport(lookup)),
+            FetchOutcome::NotResolved { kind: crate::net::DnsFailureKind::NotFound, message } if message == "no such host"
+        ));
         assert!(matches!(
             failure(&NetError::BodyTooLarge { max: 1024 }),
             FetchOutcome::TooLarge { max: 1024 }

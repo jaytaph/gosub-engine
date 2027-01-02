@@ -170,13 +170,15 @@ Events for the main document. Every event in one navigation carries the same `Na
 
 Events for everything else the page loads, delivered as `ResourceUpdate { tab_id, event }` on the separate stream from `subscribe_resource_events()`. Each carries a `RequestId` and a `RequestReference` saying what the resource belongs to.
 
-`Started`, `Redirected`, `Headers`, `Progress`, `Finished`, `Failed` and `Cancelled` are live, as are the devtools detail events `RequestSent` (the request line and headers as sent), `DnsResolved` and `Connected` (connection timings) and `BodyPreview` (the first bytes of the body, when capture is on). `Queued` · gated ·: requests currently go straight to `Started`.
+`Started`, `Redirected`, `Headers`, `Progress`, `Finished`, `Failed` and `Cancelled` are live, as are the devtools detail events `RequestSent` (the request line and headers as sent), `DnsResolved`, `DnsFailed` and `Connected` (the connection's DNS lookup and timings) and `BodyPreview` (the first bytes of the body, when capture is on). `Queued` · gated ·: requests currently go straight to `Started`.
 
 What the network stack did to a request on the way arrives as its own events, per hop, with or without a network process. Their types are in `gosub_engine::events`.
 
 | Variant | Notes |
 |---|---|
 | `Joined { leader }` | The request shares a fetch another identical request already started. Comes right after the request's `Started`. Of the fetch it gets `Progress`, `SecurityUpgraded`, the end, and a refusal or TLS failure as its `Failed`; everything else the fetch reports (`RequestSent`, `Headers`, `Cache`, connection timings, redirects) goes to the request that started it. `leader` is that request's `RequestId`, which may be another tab's (identical requests from tabs can share a fetch), or `None` when it is no engine request in flight: one already ended (cancelled while the fetch went on), or a background revalidation. |
+| `DnsResolved { host, elapsed_us, addrs, source, cached }` | The lookup for a connection, so none for a reused one. `source` is a `DnsSource`: `Override` (`dns.local.table`), `Hosts`, `System`, `Nameserver`, `Doh`, `Dot`, `Other`, or `None` for `localhost`, which is not looked up. `cached`: answered from the engine's DNS cache; `source` is then where the answer came from first. Through a proxy that looks the page's host up itself, `host` is the proxy's. |
+| `DnsFailed { host, elapsed_us, kind, message }` | The lookup failed, or its answer was refused. `DnsFailureKind`: `NotFound`, `NoAddresses`, `Blocked`, `Timeout`, `Refused` (an address the document may not reach; `message` names it), `Misconfigured` (the DNS settings are invalid), `Other`. One per attempt; the request's end follows as its own event. |
 | `Cache { outcome }` | `CacheOutcome`: `Hit` (no request went out, so no `RequestSent` or `Headers` for that hop), `Validated` (a `304`), `Stored`, `Invalidated`. |
 | `AuthRequired { target, challenges, retried }` | A `401` (`AuthTarget::Server`) or `407` (`Proxy`), once per challenged response. Each `AuthChallenge` has the `scheme` and `realm` only; nonces and tokens stay in the network stack. `retried: false` means the `401`/`407` is the response. |
 | `SecurityUpgraded { from, to, reason }` | An `http` hop sent as `https`. `UpgradeReason`: `Hsts`, `MixedContent`. |
@@ -214,7 +216,8 @@ Failures arrive as a typed [`LoadError`](https://docs.rs/gosub_engine), not an o
 |---|---|---|
 | `Blocked { reason }` | Refused before or instead of loading. `reason` is a `BlockReason`: `Policy`, `MixedContent`, `UrlPolicy`, `UnsupportedScheme`, `Cors`, `NotCached`, `BadPort`, `DnsPolicy`. | No |
 | `InvalidUrl { message }` | The URL string did not parse. | No |
-| `Connect { message }` | No connection was established: the name did not resolve, or nothing accepted it. The client does not separate the two. | Maybe |
+| `Connect { message }` | No connection was established: nothing accepted it. | Maybe |
+| `Dns { kind, message }` | The host, or the proxy's, did not resolve. `kind` is a `DnsFailureKind` (see `DnsFailed` above, except `Refused`, which fails as `Blocked` with `DnsPolicy`). `Misconfigured` is a problem with the `dns.*` settings, and `message` names the setting: point the user there. The `message` of the request's `DnsFailed` says the same without the HTTP client's wording around it. http(s) only: gopher, finger and gemini report a failed lookup as `Transfer`, or `Timeout` when it timed out, and a navigation to one with the network process on gets `Other` for both. | Maybe; not for `Misconfigured` or `Blocked` |
 | `Tls { kind, host, fingerprint, message }` | The TLS handshake with `host` failed. `kind` is a `TlsFailureKind`: `Expired`, `NotYetValid`, `UnknownIssuer`, `HostnameMismatch`, `Revoked`, `InvalidCertificate` (all `is_certificate_error()`), `Handshake`, `Other`. `fingerprint` is set only when the `gemini://` server the page asked for (not one a redirect led to) showed another certificate than the pinned one and proved it holds its key: the SHA-256 of that new certificate. Other failures leave it `None`. | No |
 | `Timeout { message }` | The request did not finish within the time limit. | Maybe |
 | `Transfer { message }` | The connection worked and then broke part way through. | Maybe |
@@ -225,7 +228,7 @@ Failures arrive as a typed [`LoadError`](https://docs.rs/gosub_engine), not an o
 | `ClientCertificate { url, status, message, presented }` | The `gemini://` server at `url` asked for a client certificate, or did not accept the one presented. `status` and `message` are the server's; `presented` says whether the request presented one. | Once the user made an identity for `url` |
 | `Other { message }` | Unclassified. | Unknown |
 
-The same type arrives on both streams: `NavigationEvent::Failed` and `ResourceEvent::Failed` carry a `LoadError`, classified from the network stack's own typed error rather than from its message. It implements `Display`, so code that only prints the error needs no change from the days when this was an `Arc<anyhow::Error>`. It is `#[non_exhaustive]`: match with a `_` arm, because variants will be added as the engine learns to tell failures apart.
+The same type arrives on both streams: `NavigationEvent::Failed` and `ResourceEvent::Failed` carry a `LoadError`, classified from the network stack's own typed error rather than from its message. It implements `Display`, so code that only prints the error needs no change from the days when this was an `Arc<anyhow::Error>`. That text is plain, and holds names and values from the page's URL and the settings: escape it before it goes into an HTML error page. It is `#[non_exhaustive]`: match with a `_` arm, because variants will be added as the engine learns to tell failures apart.
 
 ------------------------------------------------------------------------
 
@@ -320,7 +323,7 @@ Subscribe to events instead when you need the moment something changes, or detai
 
 -   **`Redraw` is still on the control bus.** It fires per frame, so a shell scrolling at 60fps puts real traffic alongside `TabCrashed`. It sits there because shells overwhelmingly want it in the same loop as navigation, and because a dropped one costs a coalesced repaint. If it becomes a problem it wants a third stream, not a bigger buffer.
 -   **The input model is thin.** `KeyDown.key` is a `String` rather than a typed key, and there is no IME composition, touch, or pointer id. `TextInput` carries committed text only, so a composition preview is the shell's to draw. `FocusChanged { editable }` is the hook for an on-screen keyboard.
--   **`LoadError::Connect` cannot tell a name that did not resolve from a host that refused**, because the HTTP client reports both as one transport failure. Splitting them wants a change in gosub-sonar; `LoadError` is `#[non_exhaustive]` so it will not be breaking.
+-   **With the network process on, most failures of a navigation are `LoadError::Other`**, a refused connection or a broken transfer too: a failed request crosses from that process as text. A failed DNS lookup keeps its variant, as do a changed certificate and a certificate request of a `gemini://` server. The request's `ResourceEvent::Failed` has the variant in every case.
 -   **`#![deny(missing_docs)]` is commented out** at the top of `lib.rs`. Some of what is public is public by accident.
 
 ------------------------------------------------------------------------
