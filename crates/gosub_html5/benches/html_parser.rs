@@ -1,20 +1,28 @@
 //! Benchmarks for the HTML5 parser covering both CPU time and heap allocations.
 //!
 //! Run timing:    cargo bench -p gosub_html5 --bench html_parser
-//! Run allocs:    cargo bench -p gosub_html5 --bench html_parser -- allocs
+//! Run allocs:    cargo bench -p gosub_html5 --bench html_parser -- alloc-
+//! Run memory:    cargo bench -p gosub_html5 --bench html_parser -- 'peak|kept'
 //! Run attrs:     cargo bench -p gosub_html5 --bench html_parser -- many-attributes
+//!
+//! - `alloc-ops`: the number of allocations
+//! - `alloc-bytes`: everything allocated, freed or not
+//! - `peak-bytes`: the most memory in use at once, the decoded input stream included
+//! - `kept-bytes`: what the finished document holds on to
 //!
 //! The allocation benchmarks use the counting global allocator in `common/alloc.rs`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, unsafe_code)]
 
 use std::hint::black_box;
 
-use criterion::{criterion_group, criterion_main, Criterion, Throughput};
+use criterion::measurement::Measurement;
+use criterion::{criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 use gosub_css3::system::Css3System;
 use gosub_html5::document::document_impl::DocumentImpl;
 use gosub_html5::parser::Html5Parser;
 use gosub_html5::{html_compile, testing::tree_construction};
 use gosub_interface::config::ModuleConfiguration;
+use gosub_shared::timing::TIMING_TABLE;
 use std::time::Duration;
 
 // The counting allocator and the WHATWG spec, shared with the tokenizer benchmarks.
@@ -23,7 +31,7 @@ mod alloc;
 #[path = "common/whatwg.rs"]
 mod whatwg;
 
-use alloc::{AllocBytes, AllocOps};
+use alloc::{AllocBytes, AllocKept, AllocOps, AllocPeak};
 use whatwg::{load_whatwg_spec_full, whatwg_slice};
 
 // Config
@@ -280,6 +288,51 @@ fn bench_alloc_bytes(c: &mut Criterion<AllocBytes>) {
     group.finish();
 }
 
+// Peak and kept memory benchmarks
+
+fn bench_memory<M: Measurement>(c: &mut Criterion<M>, name: &str) {
+    let large_html = generate_large_html();
+    let whatwg_full = load_whatwg_spec_full();
+    let whatwg = whatwg_slice(&whatwg_full);
+
+    let mut group = c.benchmark_group(format!("parser/{name}"));
+    // The numbers hardly vary, so a few samples are enough.
+    group
+        .sample_size(10)
+        .warm_up_time(Duration::from_millis(100))
+        .measurement_time(Duration::from_secs(1));
+    let documents: [(&str, &str); 3] = [
+        ("large_doc", &large_html),
+        ("whatwg_spec", &whatwg),
+        ("whatwg_full", &whatwg_full),
+    ];
+    for (name, html) in documents {
+        group.bench_function(name, |b| {
+            // The document is returned, so it is dropped after the measurement.
+            b.iter_batched(
+                || (),
+                |()| {
+                    let doc = html_compile::<Config>(black_box(html));
+                    // Each parse leaves a sample in the global timing table, which is not the
+                    // document's memory.
+                    TIMING_TABLE.lock().clear();
+                    doc
+                },
+                BatchSize::PerIteration,
+            );
+        });
+    }
+    group.finish();
+}
+
+fn bench_peak(c: &mut Criterion<AllocPeak>) {
+    bench_memory(c, "peak-bytes");
+}
+
+fn bench_kept(c: &mut Criterion<AllocKept>) {
+    bench_memory(c, "kept-bytes");
+}
+
 // Criterion groups
 
 criterion_group!(cpu_benches, bench_cpu, bench_many_attributes);
@@ -298,4 +351,22 @@ criterion_group! {
     targets = bench_alloc_bytes
 }
 
-criterion_main!(cpu_benches, alloc_ops_benches, alloc_bytes_benches);
+criterion_group! {
+    name = peak_benches;
+    config = Criterion::default().with_measurement(AllocPeak).without_plots();
+    targets = bench_peak
+}
+
+criterion_group! {
+    name = kept_benches;
+    config = Criterion::default().with_measurement(AllocKept).without_plots();
+    targets = bench_kept
+}
+
+criterion_main!(
+    cpu_benches,
+    alloc_ops_benches,
+    alloc_bytes_benches,
+    peak_benches,
+    kept_benches
+);
