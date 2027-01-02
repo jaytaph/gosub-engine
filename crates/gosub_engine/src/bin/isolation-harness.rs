@@ -6288,7 +6288,7 @@ fn engine_remote_hidden_tab<F: FontSystem + Default>() -> i32 {
                 eprintln!("could not create a zone");
                 return 1;
             };
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
             let pid = |tab: TabId| pool.snapshot().into_iter().find(|r| r.tab == tab).map(|r| r.pid);
             let until = async |what: &str, holds: &dyn Fn() -> bool| {
                 while !holds() {
@@ -6420,6 +6420,68 @@ fn engine_remote_hidden_tab<F: FontSystem + Default>() -> i32 {
                 }
             }
             println!("shown again, its page was loaded in a new renderer");
+
+            let Some(key) = pool.snapshot().into_iter().find(|r| r.tab == hidden).map(|r| r.key) else {
+                eprintln!("the tab has no renderer: {:?}", pool.snapshot());
+                return 1;
+            };
+            // Keeps the tab's renderer busy, one without a page if it had none, until the sender
+            // returned is dropped.
+            let keep_busy = || {
+                let (pool, key) = (Arc::clone(&pool), key.clone());
+                let (ready, is_ready) = std::sync::mpsc::channel();
+                let (release, released) = std::sync::mpsc::channel::<()>();
+                std::thread::spawn(move || {
+                    let Ok(renderer) = pool.renderer_for(key.zone, &key.site, hidden) else {
+                        return;
+                    };
+                    let _busy = renderer.lock();
+                    let _ = ready.send(());
+                    let _ = released.recv();
+                });
+                is_ready.recv().ok().map(|()| release)
+            };
+            let limit = |bytes: usize| {
+                let set = engine
+                    .settings()
+                    .set("renderer.process.memory_budget_bytes", Setting::UInt(bytes));
+                if let Err(e) = &set {
+                    eprintln!("could not set the limit: {e}");
+                }
+                set.is_ok()
+            };
+
+            // The same, with the script's answer coming only after the tab is shown.
+            if cfg!(feature = "js") {
+                let _ = tabs[0].send(TabCommand::SuspendDrawing).await;
+                if !limit(1) || !until("the hidden tab's renderer to go again", &|| pid(hidden).is_none()).await {
+                    return 1;
+                }
+                if !limit(1 << 40) {
+                    return 1;
+                }
+                let Some(release) = keep_busy() else {
+                    eprintln!("could not make an empty renderer");
+                    return 1;
+                };
+                let mut firehose = gosub_engine::telemetry::subscribe();
+                let source = "1".to_owned();
+                let _ = tabs[0].send(TabCommand::ExecuteScript { source }).await;
+                let _ = tabs[0].send(TabCommand::ResumeDrawing { fps: 30 }).await;
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                drop(release);
+                loop {
+                    match tokio::time::timeout_at(deadline, firehose.recv()).await {
+                        Ok(Ok(event)) if event.kind == "remote.navigate" && event.data["tab"] == name.as_str() => break,
+                        Ok(Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                        _ => {
+                            eprintln!("the page was not loaded again after a late answer");
+                            return 1;
+                        }
+                    }
+                }
+                println!("shown before a script's answer, its page was loaded too");
+            }
 
             // With no tab on screen nothing draws, and the limit still holds.
             let _ = tabs[0].send(TabCommand::SuspendDrawing).await;

@@ -1938,19 +1938,22 @@ impl<C: RenderConfiguration> BrowsingContext<C> {
     }
 
     /// A script found that the renderer no longer holds this tab's page: mark it for a
-    /// full render, which loads it there again. Call before sending the next script, and when
-    /// the tab is shown.
+    /// full render, which loads it there again. Call before sending the next script, when
+    /// the tab is shown, and when a script of a tab on screen has its answer. Returns whether
+    /// the page was lost.
     #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-    pub fn reload_lost_remote_page(&mut self) {
+    pub fn reload_lost_remote_page(&mut self) -> bool {
         let lost_under = self.remote_page_lost.swap(0, std::sync::atomic::Ordering::AcqRel);
         // a page that has been replaced since is not the one that was lost
-        if lost_under == self.remote_epoch().wrapping_add(1) {
+        let lost = lost_under == self.remote_epoch().wrapping_add(1);
+        if lost {
             log::warn!("resident renderer has no retained page for this tab; rendering it again");
             self.remote_page_ready = false;
             // Whatever input waited was for that page.
             self.remote_input_queue.clear();
             self.damage.rebuild();
         }
+        lost
     }
 
     /// Counts the documents and full renders a renderer was asked for. What a pass or a
@@ -4374,23 +4377,23 @@ mod tests {
             ctx.remote_page_ready = true;
 
             // nothing was lost
-            ctx.reload_lost_remote_page();
+            assert!(!ctx.reload_lost_remote_page());
             assert!(ctx.remote_page_ready());
 
             // lost under an epoch that has passed
             let then = ctx.remote_epoch();
             ctx.remote_epoch.fetch_add(1, Ordering::AcqRel);
             ctx.remote_page_lost.store(then.wrapping_add(1), Ordering::Release);
-            ctx.reload_lost_remote_page();
+            assert!(!ctx.reload_lost_remote_page());
             assert!(ctx.remote_page_ready(), "that was another page");
 
             // lost under the current one, and only acted on once
             ctx.remote_page_lost
                 .store(ctx.remote_epoch().wrapping_add(1), Ordering::Release);
-            ctx.reload_lost_remote_page();
+            assert!(ctx.reload_lost_remote_page());
             assert!(!ctx.remote_page_ready());
             ctx.remote_page_ready = true;
-            ctx.reload_lost_remote_page();
+            assert!(!ctx.reload_lost_remote_page());
             assert!(ctx.remote_page_ready());
         }
 

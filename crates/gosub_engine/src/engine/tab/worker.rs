@@ -2565,6 +2565,13 @@ impl<C: RenderConfiguration> TabWorker<C> {
         #[cfg(not(all(feature = "process-isolation", target_os = "linux")))]
         let current = epoch;
 
+        // The script may have found the page gone. A tab on screen loads it again now, a hidden
+        // one when it is shown.
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        if self.runtime.drawing_enabled && self.context.reload_lost_remote_page() {
+            self.runtime.dirty = true;
+        }
+
         self.remote_script_done.insert(seq, (epoch, result));
         for result in take_ready(&mut self.remote_script_done, &mut self.remote_script_published, current) {
             match result {
