@@ -221,7 +221,9 @@ pub(crate) fn layout_element_of(layer_list: Option<&LayerList>, node: NodeId) ->
 }
 
 /// The border box of `node`'s form control in its layer's coordinates, and that layer's anchor:
-/// what turns the box into viewport px for a scroll offset ([`anchored_tile_pos`]).
+/// what turns the box into viewport px for a scroll offset ([`anchored_tile_pos`]). `None` also
+/// for a box with a NaN edge (from an overflowing length or transform). An infinite one is kept:
+/// whoever uses the box cuts it to the viewport.
 fn control_anchor(layer_list: Option<&LayerList>, node: NodeId) -> Option<(Rect, TileAnchor)> {
     let layer_list = layer_list?;
     let (id, el) = layer_list
@@ -235,7 +237,10 @@ fn control_anchor(layer_list: Option<&LayerList>, node: NodeId) -> Option<(Rect,
         .values()
         .find(|layer| layer.elements.contains(id))
         .map_or(TileAnchor::Scroll, |layer| layer.anchor);
-    Some((layer_list.to_page(*id, el.box_model.border_box), anchor))
+    let bounds = layer_list.to_page(*id, el.box_model.border_box);
+    let (right, bottom) = (bounds.x + bounds.width, bounds.y + bounds.height);
+    let placed = ![bounds.x, bounds.y, right, bottom].iter().any(|v| v.is_nan());
+    placed.then_some((bounds, anchor))
 }
 
 /// A press inside the bottom-right grip of a resizable textarea starts a resize.

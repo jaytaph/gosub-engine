@@ -10863,6 +10863,103 @@ mod tests {
         assert_eq!((x, y, width, height), (0.0, 0.0, 200.0, 600.0));
     }
 
+    /// An invalid control whose box has an infinite edge is still reported: the box is cut to the
+    /// viewport.
+    #[tokio::test]
+    async fn an_invalid_control_with_an_infinite_box_is_reported() {
+        for (style, x, y, width, height) in [
+            ("width:1e39px", 0.0, 20.0, 800.0, 20.0),
+            ("height:1e39px", 0.0, 20.0, 200.0, 580.0),
+            ("padding-left:1e39px", 0.0, 20.0, 800.0, 20.0),
+            ("margin-left:1e39px", 800.0, 20.0, 0.0, 20.0),
+            ("margin-left:-1e39px", 0.0, 20.0, 0.0, 20.0),
+            ("position:relative;top:1e39px", 0.0, 600.0, 200.0, 0.0),
+            ("position:relative;top:-1e39px", 0.0, 0.0, 200.0, 0.0),
+        ] {
+            let html = format!(
+                r#"<body style="margin:0"><form action="/go" style="overflow:hidden;width:400px"><input name="q" autofocus style="{FIELD}"><input name="r" required style="{FIELD};{style}"><button>go</button></form></body>"#
+            );
+            let report = invalid_report_for(&html).await;
+            assert_eq!(
+                report,
+                (x, y, width, height, "Please fill out this field.".to_string()),
+                "{style}"
+            );
+        }
+    }
+
+    /// An invalid control whose box has a NaN edge has nowhere to report it at: the submit stops,
+    /// nothing is reported and the tab goes on.
+    #[tokio::test]
+    async fn an_invalid_control_without_a_place_stops_the_submit() {
+        use crate::events::{Modifiers, NavigationEvent, TabCommand};
+        let scales = format!("transform:{}", "scale(1e38) ".repeat(9));
+        for place in [
+            scales.as_str(),
+            "position:fixed;left:1e39px;top:1e39px",
+            "transform:translateX(1e39px)",
+            "margin-left:-1e39px;width:1e39px",
+        ] {
+            let html = format!(
+                r#"<body style="margin:0"><form action="/go" style="overflow:hidden;width:400px"><input name="q" autofocus style="{FIELD}"><input name="r" required style="{FIELD};{place}"><button>go</button></form></body>"#
+            );
+            let mut engine = engine_with_max_zones(1);
+            let mut events = engine.subscribe_events();
+            let _join = tokio::spawn(engine.start().expect("start"));
+            let mut zone = engine.zone_builder().services(services()).create().expect("zone");
+            let tab = zone.tab_builder().create().await.expect("tab");
+            tab.send(TabCommand::SetViewport {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            })
+            .await
+            .expect("viewport");
+            tab.send(TabCommand::ResumeDrawing { fps: 60 }).await.expect("drawing");
+            load_html(&tab, &mut events, &html).await;
+            let press = async |key: &str| {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let _ = tab
+                    .send(TabCommand::KeyDown {
+                        key: key.into(),
+                        code: key.into(),
+                        modifiers: Modifiers::empty(),
+                    })
+                    .await;
+            };
+            // The first ones can come before the page is laid out.
+            for _ in 0..8 {
+                press("Enter").await;
+            }
+            // Handled after every Enter: the focus gets to the button.
+            press("Tab").await;
+            press("Tab").await;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match events.recv().await {
+                        Ok(EngineEvent::FocusChanged {
+                            focused: true,
+                            editable: false,
+                            ..
+                        }) => return,
+                        Ok(EngineEvent::TabCrashed { error, .. }) => panic!("{place}: the tab crashed: {error}"),
+                        Ok(EngineEvent::FormInvalid { x, y, .. }) => panic!("{place}: reported at ({x}, {y})"),
+                        Ok(EngineEvent::Navigation {
+                            event: NavigationEvent::Started { url, .. },
+                            ..
+                        }) => panic!("{place}: the form was submitted to {url}"),
+                        Ok(_) => continue,
+                        Err(e) => panic!("{place}: no answer from the tab: {e}"),
+                    }
+                }
+            })
+            .await
+            .expect("no answer from the tab");
+            engine.shutdown().await.expect("shutdown");
+        }
+    }
+
     /// A multipart form reaches the server as `multipart/form-data` with the boundary its
     /// Content-Type names, one part per entry.
     #[tokio::test]
