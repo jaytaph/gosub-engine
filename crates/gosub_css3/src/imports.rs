@@ -16,9 +16,10 @@ use gosub_shared::config::ParserConfig;
 /// this only exists so a hostile stylesheet cannot drive unbounded recursion.
 const MAX_IMPORT_DEPTH: usize = 8;
 
-/// Ceiling on how many stylesheets one root may pull in. Cycle detection is per-path (so a
+/// Ceiling on how many stylesheets one root may request. Cycle detection is per-path (so a
 /// sheet legitimately imported down two different branches is fetched for both, as the
-/// cascade requires), which leaves a diamond able to fan out; this bounds it.
+/// cascade requires), which leaves a diamond able to fan out; this bounds it. Failed
+/// and circular imports count too: each has cost a request.
 const MAX_IMPORTED_SHEETS: usize = 64;
 
 /// Fetches an imported stylesheet.
@@ -73,6 +74,7 @@ fn resolve_into(
             log::warn!("@import budget of {MAX_IMPORTED_SHEETS} stylesheets exhausted");
             break;
         }
+        *budget -= 1;
 
         let Some((url, text)) = fetch(&base, &import.url) else {
             continue;
@@ -84,7 +86,6 @@ fn resolve_into(
             log::warn!("Skipping circular @import of {url}");
             continue;
         }
-        *budget -= 1;
 
         let config = ParserConfig {
             source: Some(url.clone()),
@@ -332,6 +333,54 @@ mod tests {
         resolve_imports(&mut sheet, &mut fetch);
 
         assert_eq!(selectors(&sheet), vec!["present", "own"]);
+    }
+
+    /// An import that cannot be fetched uses up the budget as a working one does.
+    #[test]
+    fn failed_fetches_spend_the_budget() {
+        let mut sheet = parse(&r#"@import "missing.css";"#.repeat(MAX_IMPORTED_SHEETS * 4));
+        let mut asked = 0;
+        {
+            let mut fetch = |_base: &str, _requested: &str| {
+                asked += 1;
+                None
+            };
+            resolve_imports(&mut sheet, &mut fetch);
+        }
+        assert_eq!(asked, MAX_IMPORTED_SHEETS);
+    }
+
+    /// A circular import is only recognised after its fetch, so it counts as well.
+    #[test]
+    fn circular_imports_spend_the_budget() {
+        let mut sheet = parse(r#"@import "self.css";"#);
+        let itself = r#"@import "self.css";"#.repeat(MAX_IMPORTED_SHEETS * 4);
+        let mut asked = 0;
+        {
+            let mut fetch = |_base: &str, requested: &str| {
+                asked += 1;
+                Some((requested.to_string(), itself.clone()))
+            };
+            resolve_imports(&mut sheet, &mut fetch);
+        }
+        assert_eq!(asked, MAX_IMPORTED_SHEETS);
+        assert!(sheet.rules.is_empty());
+    }
+
+    /// The budget is per root: fetches that fail inside a nested sheet spend it too.
+    #[test]
+    fn failed_fetches_in_nested_sheets_share_the_budget() {
+        let mut sheet = parse(&r#"@import "outer.css";"#.repeat(4));
+        let outer = r#"@import "missing.css";"#.repeat(MAX_IMPORTED_SHEETS);
+        let mut asked = 0;
+        {
+            let mut fetch = |_base: &str, requested: &str| {
+                asked += 1;
+                (requested == "outer.css").then(|| (requested.to_string(), outer.clone()))
+            };
+            resolve_imports(&mut sheet, &mut fetch);
+        }
+        assert_eq!(asked, MAX_IMPORTED_SHEETS);
     }
 
     /// A long chain stops at the depth limit rather than recursing without bound.
