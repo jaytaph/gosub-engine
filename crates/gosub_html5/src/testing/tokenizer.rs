@@ -6,6 +6,7 @@ use crate::tokenizer::{
     token::Token,
     {Options, Tokenizer},
 };
+use crate::writer::{write_xml_comment, xml_char};
 use gosub_shared::attributes::Attributes;
 use gosub_shared::byte_stream::{ByteStream, Config, Encoding, Location};
 use gosub_shared::types::Result;
@@ -225,6 +226,16 @@ impl TestSpec {
     }
 
     pub fn assert_valid(&self) {
+        self.assert_tokens(false);
+    }
+
+    /// For the XML violation tests: what the tokens are once written as XML. They list no
+    /// parse errors, so those are not checked.
+    pub fn assert_valid_as_xml(&self) {
+        self.assert_tokens(true);
+    }
+
+    fn assert_tokens(&self, as_xml: bool) {
         for mut builder in self.builders() {
             let mut tokenizer = builder.build();
 
@@ -244,12 +255,19 @@ impl TestSpec {
                 if let Token::Text { marks, .. } = &mut actual {
                     marks.clear();
                 }
+                if as_xml {
+                    coerce_to_xml(&mut actual);
+                }
                 assert_eq!(
                     self.escape(&actual),
                     self.escape(expected),
                     "build state: {:?}",
                     builder.state
                 );
+            }
+
+            if as_xml {
+                continue;
             }
 
             let borrowed_error_logger = tokenizer.error_logger.borrow();
@@ -348,6 +366,19 @@ impl TestSpec {
                 marks: Vec::new(),
             },
         }
+    }
+}
+
+/// Changes the token's text as `DocumentWriter` does for XML.
+fn coerce_to_xml(token: &mut Token) {
+    match token {
+        Token::Text { text, .. } => *text = text.chars().map(xml_char).collect(),
+        Token::Comment { comment, .. } => {
+            let mut written = String::new();
+            write_xml_comment(comment, &mut written);
+            *comment = written;
+        }
+        _ => {}
     }
 }
 

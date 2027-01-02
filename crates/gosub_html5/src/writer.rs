@@ -59,8 +59,36 @@ fn write_escaped(value: &str, attribute: bool, format: Format, buf: &mut String)
             '\r' if format == Format::Xml => buf.push_str("&#13;"),
             '\n' if format == Format::Xml && attribute => buf.push_str("&#10;"),
             '\t' if format == Format::Xml && attribute => buf.push_str("&#9;"),
+            _ if format == Format::Xml => buf.push(xml_char(ch)),
             _ => buf.push(ch),
         }
+    }
+}
+
+/// What XML gets for `ch`: it does not allow every character HTML does, and its parser refuses
+/// the whole document over one.
+/// <https://html.spec.whatwg.org/multipage/parsing.html#coercing-an-html-dom-into-an-infoset>
+pub(crate) fn xml_char(ch: char) -> char {
+    match ch {
+        '\t' | '\n' | '\r' | ' '..='\u{FFFD}' | '\u{10000}'.. => ch,
+        '\u{C}' => ' ',
+        _ => char::REPLACEMENT_CHARACTER,
+    }
+}
+
+/// A comment's text for XML, which allows neither `--` in it nor a `-` at its end: a space goes
+/// after such a hyphen.
+pub(crate) fn write_xml_comment(value: &str, buf: &mut String) {
+    let mut after_hyphen = false;
+    for ch in value.chars() {
+        if after_hyphen && ch == '-' {
+            buf.push(' ');
+        }
+        buf.push(xml_char(ch));
+        after_hyphen = ch == '-';
+    }
+    if after_hyphen {
+        buf.push(' ');
     }
 }
 
@@ -276,7 +304,10 @@ fn write_node<C: HasDocument>(
             NodeType::CommentNode => {
                 if let Some(value) = doc.comment_value(id) {
                     buf.push_str("<!--");
-                    buf.push_str(value);
+                    match format {
+                        Format::Html => buf.push_str(value),
+                        Format::Xml => write_xml_comment(value, buf),
+                    }
                     buf.push_str("-->");
                 }
             }
@@ -365,7 +396,7 @@ fn write_node<C: HasDocument>(
 
 #[cfg(test)]
 mod tests {
-    use super::write_attribute_name;
+    use super::{write_attribute_name, write_xml_comment, xml_char};
 
     fn name(input: &str) -> String {
         let mut buf = String::new();
@@ -392,5 +423,46 @@ mod tests {
     fn ordinary_attribute_names_are_untouched() {
         assert_eq!(name("viewBox"), "viewBox");
         assert_eq!(name("data-foo"), "data-foo");
+    }
+
+    #[test]
+    fn xml_gets_only_characters_it_allows() {
+        for ch in [
+            '\t',
+            '\n',
+            '\r',
+            ' ',
+            '\u{7F}',
+            '\u{D7FF}',
+            '\u{E000}',
+            '\u{FFFD}',
+            '\u{10000}',
+            '\u{10FFFF}',
+        ] {
+            assert_eq!(xml_char(ch), ch, "{ch:?}");
+        }
+        assert_eq!(xml_char('\u{C}'), ' ');
+        for ch in [
+            '\0', '\u{1}', '\u{8}', '\u{B}', '\u{E}', '\u{1F}', '\u{FFFE}', '\u{FFFF}',
+        ] {
+            assert_eq!(xml_char(ch), '\u{FFFD}', "{ch:?}");
+        }
+    }
+
+    #[test]
+    fn an_xml_comment_has_no_double_hyphen_and_no_hyphen_at_its_end() {
+        for (value, written) in [
+            ("", ""),
+            (" foo ", " foo "),
+            ("-foo-bar", "-foo-bar"),
+            (" foo -- bar ", " foo - - bar "),
+            ("----", "- - - - "),
+            (" foo -", " foo - "),
+            ("a\u{C}b\u{1}", "a b\u{FFFD}"),
+        ] {
+            let mut buf = String::new();
+            write_xml_comment(value, &mut buf);
+            assert_eq!(buf, written, "{value:?}");
+        }
     }
 }

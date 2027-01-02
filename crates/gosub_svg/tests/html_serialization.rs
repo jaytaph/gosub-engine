@@ -102,3 +102,32 @@ fn an_xlink_attribute_in_a_shadow_tree_is_declared() -> Result<(), Box<dyn std::
     assert!(svg.tree.root().has_children(), "the rectangle must survive decoding");
     Ok(())
 }
+
+/// HTML allows `--` in a comment and characters that XML does not; the decoder refuses the whole
+/// image over one.
+#[test]
+fn an_inline_svg_with_content_xml_does_not_allow_decodes() -> Result<(), Box<dyn std::error::Error>> {
+    for inner in [
+        "<!-- foo -- bar -->",
+        "<!-- foo --->",
+        "<!-- ---- icon ---- -->",
+        "<!-- \u{1} -->",
+        "<text>a\u{c}b</text>",
+        "<text>a\u{ffff}b</text>",
+        "<text>a\u{1}b</text>",
+        "<text>a&#1;b</text>",
+        "<g data-a='x\u{c}y\u{1}'></g>",
+        "<style>/* \u{1} */</style>",
+    ] {
+        let doc = html_compile::<Config>(&format!(
+            "<svg id=target width=20 height=10>{inner}<rect width=20 height=10 /></svg>"
+        ));
+        let id = doc.node_by_named_id("target").ok_or("inline SVG was not parsed")?;
+        let svg = SVGDocument::from_html_doc::<Config>(id, doc).map_err(|e| format!("{inner:?}: {e}"))?;
+        assert!(
+            svg.tree.root().has_children(),
+            "{inner:?}: the rectangle must survive decoding"
+        );
+    }
+    Ok(())
+}

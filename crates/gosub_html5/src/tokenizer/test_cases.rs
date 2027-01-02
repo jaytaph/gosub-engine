@@ -1,4 +1,4 @@
-use crate::testing::tokenizer::{self, FixtureFile};
+use crate::testing::tokenizer::{self, FixtureFile, TestSpec};
 use test_case::test_case;
 
 #[test_case("contentModelFlags.test")]
@@ -14,17 +14,13 @@ use test_case::test_case;
 #[test_case("test4.test")]
 #[test_case("unicodeCharsProblematic.test")]
 #[test_case("unicodeChars.test")]
-// #[test_case("xmlViolation.test")]
+#[test_case("xmlViolation.test")]
 fn tokenization(filename: &str) {
     let root = tokenizer::fixture_from_filename(filename).unwrap();
 
-    let tests = match root {
-        FixtureFile::Tests { tests } => tests,
-        FixtureFile::XmlTests { tests } => tests,
-    };
-
-    for test in tests {
-        test.assert_valid();
+    match root {
+        FixtureFile::Tests { tests } => tests.iter().for_each(TestSpec::assert_valid),
+        FixtureFile::XmlTests { tests } => tests.iter().for_each(TestSpec::assert_valid_as_xml),
     }
 }
 
