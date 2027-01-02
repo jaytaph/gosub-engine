@@ -1152,6 +1152,25 @@ fn scripts_run_in_the_resident_renderer() {
     );
 }
 
+/// The listeners of a page in its resident renderer run on a click and on keys, scripts sent
+/// to it see its document, and what they change is drawn.
+#[cfg(target_os = "linux")]
+#[test]
+fn scripts_work_on_the_document_in_the_resident_renderer() {
+    let out = run("engine-remote-listeners");
+
+    if out.status.code() == Some(2) {
+        eprintln!("skipping: {}", String::from_utf8_lossy(&out.stderr).trim());
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "listeners in the resident renderer failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// Every control through the engine: a text burst, a toggle, a select changed
 /// closed and scrolled open, a date from the picker round trip and a slider
 /// dragged through the broker, proved by one submission; scroll keys with

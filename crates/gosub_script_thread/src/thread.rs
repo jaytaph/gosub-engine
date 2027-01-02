@@ -188,6 +188,19 @@ struct Shared {
     limit: std::sync::OnceLock<Duration>,
     /// The watch, once it has started: one per page.
     watching: std::sync::OnceLock<std::thread::Thread>,
+    /// What ends a script that runs too long instead of a watch, for a page on a thread this
+    /// crate did not start ([`InlinePage`]).
+    alarm: Option<Box<dyn ScriptAlarm>>,
+}
+
+/// Ends the script that runs too long in a process that can start no thread to watch it.
+/// Called on the page's thread.
+pub trait ScriptAlarm: Send + Sync {
+    /// A script, a listener or a timer starts: `terminator` is to be asked to end it once it has
+    /// run for `limit`.
+    fn start(&self, limit: Duration, terminator: &ScriptTerminator);
+    /// It has ended. Also called where [`Self::start`] was not: a script without a host.
+    fn stop(&self);
 }
 
 impl Shared {
@@ -195,13 +208,47 @@ impl Shared {
         self.next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// What the page's thread shares with its watches, before there is a host.
+    fn new(make: HostFactory, origin: Arc<Mutex<String>>, alarm: Option<Box<dyn ScriptAlarm>>) -> Self {
+        Self {
+            running: Mutex::new(None),
+            terminator: std::sync::OnceLock::new(),
+            origin,
+            next_id: std::sync::atomic::AtomicU64::new(1),
+            make: Mutex::new(Some(make)),
+            limit: std::sync::OnceLock::new(),
+            watching: std::sync::OnceLock::new(),
+            alarm,
+        }
+    }
+
+    /// `running` runs from here on.
+    fn start(&self, running: Running) {
+        *self.running.lock() = Some(running);
+        if let (Some(alarm), Some(terminator)) = (&self.alarm, self.terminator.get()) {
+            let limit = match running.watched {
+                Watched::Within(own) => own,
+                Watched::ByCaller | Watched::ByPage => self.limit.get().copied().unwrap_or(Duration::MAX),
+            };
+            alarm.start(limit, terminator);
+        }
+    }
+
+    /// Nothing runs from here on.
+    fn stop(&self) {
+        *self.running.lock() = None;
+        if let Some(alarm) = &self.alarm {
+            alarm.stop();
+        }
+    }
+
     /// Marks `running` as what runs for `run`. A request to stop that came too late for what ran
     /// before is forgotten first, as in [`run_script`].
     fn running<T>(&self, host: &mut dyn ScriptHost, running: Running, run: impl FnOnce(&mut dyn ScriptHost) -> T) -> T {
         host.forget_termination();
-        *self.running.lock() = Some(running);
+        self.start(running);
         let out = run(host);
-        *self.running.lock() = None;
+        self.stop();
         out
     }
 
@@ -264,15 +311,7 @@ impl ScriptThread {
     pub fn new(make: HostFactory, lender: Lender, origin: Arc<Mutex<String>>) -> Self {
         Self {
             queue: Mutex::new(Queue::Idle(lender)),
-            shared: Arc::new(Shared {
-                running: Mutex::new(None),
-                terminator: std::sync::OnceLock::new(),
-                origin,
-                next_id: std::sync::atomic::AtomicU64::new(1),
-                make: Mutex::new(Some(make)),
-                limit: std::sync::OnceLock::new(),
-                watching: std::sync::OnceLock::new(),
-            }),
+            shared: Arc::new(Shared::new(make, origin, None)),
         }
     }
 
@@ -446,8 +485,11 @@ impl Host {
 }
 
 /// Starts the page's watch once there are both a host and the limit of the page, and not
-/// again.
+/// again. A page with an alarm needs none.
 fn watch(shared: &Arc<Shared>) -> Result<(), ScriptError> {
+    if shared.alarm.is_some() {
+        return Ok(());
+    }
     let Some(&limit) = shared.limit.get() else {
         return Ok(());
     };
@@ -513,6 +555,56 @@ pub fn fire_event(event: &DomEvent, lent: Lent<'_>) -> bool {
             log::debug!("a {} listener was ended: {e}", event.kind);
             true
         }
+    }
+}
+
+/// A page on a thread this crate did not start, for a process with one thread that may start no
+/// other: the same host and the same runs as on a [`ScriptThread`], with a [`ScriptAlarm`] for
+/// its watch. Work is run where it is asked for; there is no queue, and the page's timers do not
+/// run. One per thread: [`fire_event`] and [`page_listens`] reach it there until it is dropped.
+pub struct InlinePage {
+    host: Rc<RefCell<Host>>,
+    shared: Arc<Shared>,
+}
+
+impl InlinePage {
+    /// `make` runs for the page's first script, as for [`ScriptThread::new`]. Each script of the
+    /// parse and each listener may run for `limit`.
+    pub fn new(make: HostFactory, limit: Duration, origin: Arc<Mutex<String>>, alarm: Box<dyn ScriptAlarm>) -> Self {
+        let host = Rc::new(RefCell::new(Host { made: None }));
+        let shared = Arc::new(Shared::new(make, origin, Some(alarm)));
+        let _ = shared.limit.set(limit);
+        PAGE.with(|page| *page.borrow_mut() = Some((Rc::clone(&host), Arc::clone(&shared))));
+        Self { host, shared }
+    }
+
+    /// The page's scripts, as a [`ScriptTask`] reaches them.
+    pub fn scripts(&self) -> Scripts<'_> {
+        Scripts {
+            host: &self.host,
+            shared: &self.shared,
+        }
+    }
+
+    /// The host for the parse of the page's document; `on_error` gets the scripts that fail.
+    pub fn parse_host(&self, on_error: ErrorSink) -> Box<dyn ScriptHost> {
+        Box::new(ParseHost {
+            host: Rc::clone(&self.host),
+            shared: Arc::clone(&self.shared),
+            on_error,
+        })
+    }
+}
+
+impl Drop for InlinePage {
+    fn drop(&mut self) {
+        PAGE.with(|page| {
+            let mut page = page.borrow_mut();
+            // a page made on this thread since has taken its place
+            if page.as_ref().is_some_and(|(host, _)| Rc::ptr_eq(host, &self.host)) {
+                *page = None;
+            }
+        });
     }
 }
 
@@ -641,7 +733,7 @@ fn run_script(
         host.forget_termination();
     }
     shared.origin.lock().clone_from(&origin.url);
-    *shared.running.lock() = Some(Running {
+    shared.start(Running {
         id,
         since: std::time::Instant::now(),
         watched,
@@ -657,7 +749,7 @@ fn run_script(
             Err(e.clone())
         }
     };
-    *shared.running.lock() = None;
+    shared.stop();
     kept.end_if_out_of_memory();
 
     result
@@ -935,6 +1027,95 @@ mod tests {
         let _ = forgets.shared.set(Arc::downgrade(&thread.shared));
 
         (thread, checkpoints, forgets)
+    }
+
+    /// Ends what runs after its limit from a thread of its own, and notes the limits.
+    #[derive(Default)]
+    struct TestAlarm {
+        limits: Arc<Mutex<Vec<Duration>>>,
+        running: Arc<Mutex<u32>>,
+    }
+
+    impl ScriptAlarm for TestAlarm {
+        fn start(&self, limit: Duration, terminator: &ScriptTerminator) {
+            self.limits.lock().push(limit);
+            *self.running.lock() += 1;
+            let (run, running, terminator) = (*self.running.lock(), Arc::clone(&self.running), terminator.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(limit.min(Duration::from_secs(5)));
+                if *running.lock() == run {
+                    terminator.terminate();
+                }
+            });
+        }
+
+        fn stop(&self) {
+            *self.running.lock() += 1;
+        }
+    }
+
+    fn inline_page(limit: Duration) -> (InlinePage, Arc<Mutex<Vec<Duration>>>) {
+        let alarm = TestAlarm::default();
+        let limits = Arc::clone(&alarm.limits);
+        let page = InlinePage::new(
+            Box::new(|| {
+                Ok(Box::new(StubHost {
+                    stop: Arc::default(),
+                    checkpoints: Arc::default(),
+                    forgets: Arc::default(),
+                }) as Box<dyn ScriptHost>)
+            }),
+            limit,
+            Arc::default(),
+            Box::new(alarm),
+        );
+        (page, limits)
+    }
+
+    /// A page on this thread: its scripts run here and the alarm ends one that runs too long,
+    /// at the page's limit or at its own.
+    #[test]
+    fn an_inline_page_runs_here_and_its_alarm_ends_a_runaway() {
+        let (page, limits) = inline_page(Duration::from_millis(40));
+        let origin = ScriptOrigin::default();
+        assert!(!page_listens(), "no host before the first script");
+        assert!(!page.scripts().active());
+
+        let errors = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&errors);
+        let mut parse = page.parse_host(Arc::new(move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(parse.execute("abc", &origin), Ok(ScriptValue::Number(3.0)));
+        assert!(page_listens() && page.scripts().active());
+        let ended = parse.execute("spin", &origin).map_err(|e| e.kind);
+        assert_eq!(ended, Err(ScriptErrorKind::Terminated));
+        assert_eq!(errors.load(Ordering::SeqCst), 1);
+
+        let own = Duration::from_millis(20);
+        let ended = page.scripts().run("spin", &origin, own, Lent::default());
+        assert_eq!(ended.map_err(|e| e.kind), Err(ScriptErrorKind::Terminated));
+        let value = page.scripts().run("ab", &origin, LONG, Lent::default());
+        assert_eq!(value, Ok(ScriptValue::Number(2.0)));
+        let page_limit = Duration::from_millis(40);
+        assert_eq!(*limits.lock(), vec![page_limit, page_limit, own, LONG]);
+        assert!(page.shared.watching.get().is_none(), "no thread to watch it");
+    }
+
+    /// The next page on the thread takes the place of the one before, also when that one goes
+    /// after it.
+    #[test]
+    fn an_inline_page_is_reached_until_it_goes() {
+        let run = |page: &InlinePage| page.scripts().run("a", &ScriptOrigin::default(), LONG, Lent::default());
+        let (first, _) = inline_page(LONG);
+        run(&first).unwrap();
+        let (second, _) = inline_page(LONG);
+        assert!(!page_listens(), "the second has no host yet");
+        run(&second).unwrap();
+        drop(first);
+        assert!(page_listens());
+        drop(second);
+        assert!(!page_listens());
     }
 
     const LONG: Duration = Duration::from_secs(30);

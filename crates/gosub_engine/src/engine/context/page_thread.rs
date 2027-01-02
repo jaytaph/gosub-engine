@@ -544,13 +544,13 @@ mod tests {
 
         handle
             .post(|page| {
-                page.rebuild_pipeline_cache_if_needed();
+                page.rebuild_pipeline_cache_if_needed(super::super::RasterArea::Window);
                 PageUpdate::Nothing
             })
             .unwrap_or_else(|_| unreachable!());
         handle
             .post(|page| {
-                page.rebuild_pipeline_cache_if_needed();
+                page.rebuild_pipeline_cache_if_needed(super::super::RasterArea::Window);
                 PageUpdate::Autofocused(true)
             })
             .unwrap_or_else(|_| unreachable!());
@@ -660,7 +660,7 @@ mod tests {
 
         handle
             .post(|page| {
-                page.rebuild_pipeline_cache_if_needed();
+                page.rebuild_pipeline_cache_if_needed(super::super::RasterArea::Window);
                 PageUpdate::Autofocused(true)
             })
             .unwrap_or_else(|_| unreachable!());

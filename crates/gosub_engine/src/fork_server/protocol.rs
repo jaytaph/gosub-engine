@@ -521,6 +521,10 @@ pub struct PageSummary {
     /// with a page's first pass only, and bounded by the report's own caps.
     #[serde(default)]
     pub diagnostics: Option<crate::engine::diagnostics::PageDiagnostics>,
+    /// A script changed the page and what it shows now was not sent: the broker is to ask for
+    /// the page again ([`ToRenderer::MediaLanded`]).
+    #[serde(default)]
+    pub stale: bool,
 }
 
 /// An element a `#fragment` can scroll to, in layout order.

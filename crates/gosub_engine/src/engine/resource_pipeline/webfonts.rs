@@ -40,6 +40,10 @@ impl Face {
 /// Hands a face to one particular font system: `(bytes, css_family)`.
 type RegisterInto = Box<dyn FnMut(Vec<u8>, &str) -> Result<(), gosub_interface::font::FontError> + Send>;
 
+/// Fetches one source of a face, waiting for it.
+#[cfg(all(feature = "process-isolation", target_os = "linux"))]
+type FetchFrom = Box<dyn Fn(&str) -> Option<Fetched> + Send>;
+
 /// Where a kept-back face's bytes are.
 enum Held {
     /// Not asked for: fetched when the face comes to apply. What a renderer process keeps, as
@@ -81,6 +85,10 @@ pub struct DeferredFonts {
     /// [`DeferredFonts::register_applicable_where_loaded`]. That one is the zone's, which is not
     /// what every backend lays text out with from the context's side.
     register: Option<RegisterInto>,
+    /// Fetches the faces nothing was fetched of, for a page that has no runtime to fetch them
+    /// behind the load ([`DeferredFonts::fetched_by`]).
+    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+    fetch: Option<FetchFrom>,
 }
 
 /// The faces by family and first source, without their bytes.
@@ -108,7 +116,18 @@ impl DeferredFonts {
             slots: Arc::new(Mutex::new(slots)),
             landed: Arc::default(),
             register: None,
+            #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+            fetch: None,
         }
+    }
+
+    /// The set of [`load_web_fonts_blocking`], with what [`Self::register_applicable_where_loaded`]
+    /// fetches a face with once it applies, and the font system it goes to.
+    #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+    pub(crate) fn fetched_by(mut self, fetch: FetchFrom, register: RegisterInto) -> Self {
+        self.fetch = Some(fetch);
+        self.register = Some(register);
+        self
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -175,6 +194,13 @@ impl DeferredFonts {
         let Some(mut register) = self.register.take() else {
             return false;
         };
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        if let Some(fetch) = self.fetch.take() {
+            let registered = self.register_applicable_fetching(doc, base_url, &*fetch, &mut *register);
+            self.fetch = Some(fetch);
+            self.register = Some(register);
+            return registered;
+        }
         let registered = self.register_applicable(doc, base_url, &mut register);
         self.register = Some(register);
         registered

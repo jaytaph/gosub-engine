@@ -6,20 +6,17 @@
 //! handler asks the engine to end the script, and if that has not happened a moment
 //! later the alarm ends the renderer, as it does for a render that never finishes.
 
-use crate::engine::script::{self, ScriptLimits};
+use crate::engine::script::{self, unavailable, ScriptLimits};
+use crate::engine::PageScripts;
 use crate::fork_server::protocol::{
     clip_script_text, ScriptReport, ScriptSettings, MAX_SCRIPT_REPORTS, MAX_SCRIPT_TEXT,
 };
 use crate::net::resource_loader::ResourceLoader;
 use crate::net::types::ResourceKind;
 use gosub_html5::parser::ScriptSource;
-use gosub_interface::script::{
-    DocumentReadiness, DomEvent, FetchedScript, Lent, ModuleScript, ScriptError, ScriptErrorKind, ScriptHost,
-    ScriptOrigin, ScriptTerminator, ScriptValue,
-};
+use gosub_interface::script::{FetchedScript, ScriptError, ScriptTerminator};
+use gosub_script_thread::{HostFactory, ScriptAlarm};
 use parking_lot::Mutex;
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -52,19 +49,16 @@ fn expired() {
     }
 }
 
+/// What the scripts of a request reported, until it is sent.
 #[derive(Default)]
-struct Reports {
-    list: Vec<ScriptReport>,
-    /// The URL of the script that is running, for its console lines.
-    origin: String,
-}
+pub(super) struct Reports(Vec<ScriptReport>);
 
 impl Reports {
     /// Keeps `report`, up to what one exchange carries; says once that more was dropped.
     fn push(&mut self, report: ScriptReport) {
-        match self.list.len() {
-            n if n < MAX_KEPT_REPORTS => self.list.push(report),
-            MAX_KEPT_REPORTS => self.list.push(ScriptReport::Console {
+        match self.0.len() {
+            n if n < MAX_KEPT_REPORTS => self.0.push(report),
+            MAX_KEPT_REPORTS => self.0.push(ScriptReport::Console {
                 level: gosub_interface::script::ConsoleLevel::Warn.into(),
                 text: "more script output of this page was dropped".to_owned(),
                 origin: String::new(),
@@ -73,115 +67,109 @@ impl Reports {
         }
     }
 
-    fn error(&mut self, error: &ScriptError) {
-        self.push(ScriptReport::Error {
-            message: clip_script_text(error.message.clone()),
-            line: error.line,
-            column: error.column,
+    /// The answer of a script the broker sent. Not through [`Self::push`]: it is what the
+    /// request was for.
+    pub(super) fn answer(&mut self, result: Result<serde_json::Value, ScriptError>) {
+        self.0.push(match result.map(|value| value.to_string()) {
+            Ok(json) if json.len() <= MAX_SCRIPT_TEXT => ScriptReport::Result { json },
+            Ok(_) => error(&unavailable("the script's value is too large to report")),
+            Err(e) => error(&e),
         });
+    }
+
+    pub(super) fn take(&mut self) -> Vec<ScriptReport> {
+        std::mem::take(&mut self.0)
     }
 }
 
-struct Inner {
-    host: Box<dyn ScriptHost>,
-    /// How long one script of the document may run.
-    limit: Duration,
-    /// When the request being served runs out; no script gets longer than that.
-    request_ends: Instant,
-    /// When the time of the script that ran last is up, for its promise jobs too.
-    jobs_end: Instant,
+fn error(error: &ScriptError) -> ScriptReport {
+    ScriptReport::Error {
+        message: clip_script_text(error.message.clone()),
+        line: error.line,
+        column: error.column,
+    }
 }
 
-impl Inner {
-    /// Runs `work` on the host with the alarm set to `limit`, and puts the request's own
-    /// deadline back after it.
-    fn bounded<T>(&mut self, limit: Duration, work: impl FnOnce(&mut dyn ScriptHost) -> T) -> T {
-        let left = self.request_ends.saturating_duration_since(Instant::now());
-        // before the alarm is set: what it asks for from here on is about this work
-        self.host.forget_termination();
-        *RUNNING.lock() = Some(self.host.terminator());
+/// When the request being served runs out. The time its scripts take is theirs: what the
+/// renderer does itself is held to `ends`, which moves on with each script, up to `at_last`.
+pub(super) struct Deadlines {
+    ends: Instant,
+    at_last: Instant,
+    script_started: Option<Instant>,
+}
+
+impl Deadlines {
+    /// A request that began at `now` and may take `own` besides its scripts, and `in_all` with
+    /// them.
+    pub(super) fn new(now: Instant, own: Duration, in_all: Duration) -> Self {
+        Self {
+            ends: now + own,
+            at_last: now + in_all,
+            script_started: None,
+        }
+    }
+
+    fn script_starts(&mut self, now: Instant) -> Duration {
+        self.script_started = Some(now);
+        self.at_last.saturating_duration_since(now)
+    }
+
+    /// What is left for the rest of the request.
+    fn script_stopped(&mut self, now: Instant) -> Duration {
+        if let Some(started) = self.script_started.take() {
+            self.ends = (self.ends + now.saturating_duration_since(started)).min(self.at_last);
+        }
+        self.ends.saturating_duration_since(now)
+    }
+}
+
+/// The bound on a script in this process: its own alarm, which for the rest of the request is
+/// the request's deadline.
+struct RendererAlarm {
+    deadlines: Arc<Mutex<Deadlines>>,
+}
+
+impl ScriptAlarm for RendererAlarm {
+    fn start(&self, limit: Duration, terminator: &ScriptTerminator) {
+        *RUNNING.lock() = Some(terminator.clone());
+        let left = self.deadlines.lock().script_starts(Instant::now());
         if gosub_sandbox::arm_soft_deadline(limit.min(left), GRACE, expired).is_err() {
             gosub_sandbox::exit_now(1);
         }
+    }
 
-        let out = work(self.host.as_mut());
-
-        let left = self
-            .request_ends
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(1));
-        if gosub_sandbox::arm_deadline(left).is_err() {
+    fn stop(&self) {
+        let left = self.deadlines.lock().script_stopped(Instant::now());
+        if gosub_sandbox::arm_deadline(left.max(Duration::from_millis(1))).is_err() {
             gosub_sandbox::exit_now(1);
         }
         *RUNNING.lock() = None;
-
-        out
-    }
-
-    /// Runs a script with `limit` to spend. What it leaves is for its promise jobs.
-    fn execute(
-        &mut self,
-        limit: Duration,
-        source: &str,
-        origin: &ScriptOrigin,
-        lent: Lent<'_>,
-    ) -> Result<ScriptValue, ScriptError> {
-        // an instant, not what is left: the jobs may start later than the script ended
-        self.jobs_end = Instant::now() + limit;
-        self.bounded(limit, |host| host.execute_with(source, origin, lent))
-    }
-
-    /// [`Self::execute`] for a module script whose graph was fetched.
-    fn execute_module(
-        &mut self,
-        limit: Duration,
-        module: &ModuleScript,
-        origin: &ScriptOrigin,
-        lent: Lent<'_>,
-    ) -> Result<ScriptValue, ScriptError> {
-        self.jobs_end = Instant::now() + limit;
-        self.bounded(limit, |host| host.execute_module_with(module, origin, lent))
-    }
-
-    /// Runs the promise jobs of the script that ran last, in the time it left. The alarm
-    /// asks once, so they get a deadline of their own.
-    fn jobs(&mut self, lent: Lent<'_>) -> Result<(), ScriptError> {
-        let left = self.jobs_end.saturating_duration_since(Instant::now());
-        self.bounded(left, |host| host.microtask_checkpoint_with(lent))
     }
 }
 
-/// The script host of one document in this renderer, and what its scripts reported
-/// since the last [`PageScripts::take_reports`].
-pub(super) struct PageScripts {
-    inner: Rc<RefCell<Inner>>,
-    reports: Arc<Mutex<Reports>>,
-    /// The document's URL, which names a script that is not the page's own.
-    url: String,
-}
-
-impl PageScripts {
-    /// A host for the document at `url`, or `None` when this build has no script engine.
-    pub(super) fn new<C: crate::html::RenderConfiguration>(
-        settings: ScriptSettings,
-        url: &str,
-        request_ends: Instant,
-    ) -> Option<Self> {
-        let reports = Arc::new(Mutex::new(Reports::default()));
-        let console = Arc::clone(&reports);
-        let limits = ScriptLimits {
-            heap_bytes: settings.heap_limit_bytes.min(MAX_HEAP_BYTES) as usize,
-            single_threaded: true,
-        };
+/// What the scripts of a document run with in this renderer. They report to `reports`, and
+/// none runs past the last of `deadlines`.
+pub(super) fn page_scripts<C: crate::html::RenderConfiguration>(
+    settings: ScriptSettings,
+    loader: Arc<dyn ResourceLoader>,
+    reports: &Arc<Mutex<Reports>>,
+    deadlines: &Arc<Mutex<Deadlines>>,
+) -> PageScripts {
+    let limits = ScriptLimits {
+        heap_bytes: settings.heap_limit_bytes.min(MAX_HEAP_BYTES) as usize,
+        single_threaded: true,
+    };
+    let origin = Arc::new(Mutex::new(String::new()));
+    let (console, console_origin) = (Arc::clone(reports), Arc::clone(&origin));
+    let host: HostFactory = Box::new(move || {
         // the renderer is not told the zone's user agent or languages (JS-14)
         let navigator = script::Navigator::new(crate::net::default_user_agent(None), None);
-        let host = script::page_host::<C>(
+        script::page_host::<C>(
             limits,
             &navigator,
             Arc::new(move |level, text| {
-                let mut reports = console.lock();
-                let origin = reports.origin.clone();
-                reports.push(ScriptReport::Console {
+                let origin = clip_script_text(console_origin.lock().clone());
+                console.lock().push(ScriptReport::Console {
                     level: level.into(),
                     text: clip_script_text(text),
                     origin,
@@ -191,169 +179,52 @@ impl PageScripts {
             None,
             // what its scripts ask of the tab does not leave the renderer yet (JS-14)
             None,
-        );
-        let host = match host {
-            Ok(host) => host,
-            Err(e) => {
-                log::warn!("{url} runs no scripts: {}", e.message);
-                return None;
-            }
-        };
-
-        Some(Self {
-            inner: Rc::new(RefCell::new(Inner {
-                host,
-                limit: Duration::from_millis(settings.max_run_ms),
-                request_ends,
-                jobs_end: Instant::now(),
-            })),
-            reports,
-            url: url.to_owned(),
-        })
-    }
-
-    /// A request that may run scripts has begun; it ends at `request_ends`.
-    pub(super) fn begin_request(&self, request_ends: Instant) {
-        self.inner.borrow_mut().request_ends = request_ends;
-    }
-
-    /// The host as the HTML parser takes it.
-    pub(super) fn for_parser(&self) -> Box<dyn ScriptHost> {
-        Box::new(Parsing {
-            inner: Rc::clone(&self.inner),
-            reports: Arc::clone(&self.reports),
-        })
-    }
-
-    /// Runs `source` and the promise jobs it queues, and reports its value or its error.
-    pub(super) fn execute(&self, source: &str, limit: Duration) {
-        let origin = ScriptOrigin {
-            url: self.url.clone(),
-            line: 0,
-            element: None,
-            muted_errors: false,
-        };
-        self.reports.lock().origin = clip_script_text(origin.url.clone());
-        let mut inner = self.inner.borrow_mut();
-        let result = inner.execute(limit, source, &origin, Lent::default());
-        // Then its promise jobs, unless it was ended, in what is left of `limit`. Jobs that
-        // are ended report that over the script's own exception. Both as the script thread
-        // has it.
-        let result = match result {
-            Err(e) if e.kind != ScriptErrorKind::Exception => Err(e),
-            result => inner.jobs(Lent::default()).and(result),
-        };
-        drop(inner);
-
-        let mut reports = self.reports.lock();
-        match result.map(|value| script::to_json(value).to_string()) {
-            // not through `push`: the answer is what the request was for
-            Ok(json) if json.len() <= MAX_SCRIPT_TEXT => reports.list.push(ScriptReport::Result { json }),
-            Ok(_) => reports.list.push(ScriptReport::Error {
-                message: "the script's value is too large to report".to_owned(),
-                line: 0,
-                column: 0,
-            }),
-            Err(e) => reports.list.push(ScriptReport::Error {
-                message: clip_script_text(e.message),
-                line: e.line,
-                column: e.column,
-            }),
-        }
-    }
-
-    pub(super) fn take_reports(&self) -> Vec<ScriptReport> {
-        std::mem::take(&mut self.reports.lock().list)
-    }
-}
-
-/// The host during a parse: each call bounded, each failure reported.
-struct Parsing {
-    inner: Rc<RefCell<Inner>>,
-    reports: Arc<Mutex<Reports>>,
-}
-
-impl ScriptHost for Parsing {
-    fn execute_with(
-        &mut self,
-        source: &str,
-        origin: &ScriptOrigin,
-        lent: Lent<'_>,
-    ) -> Result<ScriptValue, ScriptError> {
-        self.reports.lock().origin = clip_script_text(origin.url.clone());
-        let mut inner = self.inner.borrow_mut();
-        let limit = inner.limit;
-        let result = inner.execute(limit, source, origin, lent);
-        if let Err(e) = &result {
-            self.reports.lock().error(e);
-        }
-        result
-    }
-
-    /// Not bounded: what the fetch waits for is the network, as for an external classic script.
-    fn fetch_module_graph(
-        &mut self,
-        source: Option<&str>,
-        origin: &ScriptOrigin,
-        fetch: &(dyn Fn(&str) -> Option<String> + Sync),
-    ) -> Option<ModuleScript> {
-        self.inner.borrow_mut().host.fetch_module_graph(source, origin, fetch)
-    }
-
-    fn execute_module_with(
-        &mut self,
-        module: &ModuleScript,
-        origin: &ScriptOrigin,
-        lent: Lent<'_>,
-    ) -> Result<ScriptValue, ScriptError> {
-        self.reports.lock().origin = clip_script_text(origin.url.clone());
-        let mut inner = self.inner.borrow_mut();
-        let limit = inner.limit;
-        let result = inner.execute_module(limit, module, origin, lent);
-        if let Err(e) = &result {
-            self.reports.lock().error(e);
-        }
-        result
-    }
-
-    fn microtask_checkpoint_with(&mut self, lent: Lent<'_>) -> Result<(), ScriptError> {
-        let mut inner = self.inner.borrow_mut();
-        let result = inner.jobs(lent);
-        if let Err(e) = &result {
-            self.reports.lock().error(e);
-        }
-        result
-    }
-
-    fn document_readiness(&mut self, readiness: DocumentReadiness, lent: Lent<'_>) {
-        self.inner.borrow_mut().host.document_readiness(readiness, lent);
-    }
-
-    /// The listeners run on a script's time, as one of the parse's scripts.
-    fn dispatch_event(&mut self, event: &DomEvent, lent: Lent<'_>) -> Result<bool, ScriptError> {
-        let mut inner = self.inner.borrow_mut();
-        let limit = inner.limit;
-        let result = inner.bounded(limit, |host| host.dispatch_event(event, lent));
-        if let Err(e) = &result {
-            self.reports.lock().error(e);
-        }
-        result
-    }
-
-    fn terminator(&self) -> ScriptTerminator {
-        self.inner.borrow().host.terminator()
+        )
+    });
+    let errors = Arc::clone(reports);
+    PageScripts {
+        host,
+        limit: Duration::from_millis(settings.max_run_ms),
+        origin,
+        alarm: Box::new(RendererAlarm {
+            deadlines: Arc::clone(deadlines),
+        }),
+        on_error: Arc::new(move |e| errors.lock().push(error(e))),
+        sources: Arc::new(LoaderScripts(loader)),
     }
 }
 
 /// External scripts for a parse in this renderer: fetched through the broker, like the
 /// page's stylesheets.
 #[derive(Debug)]
-pub(super) struct LoaderScripts(pub Arc<dyn ResourceLoader>);
+struct LoaderScripts(Arc<dyn ResourceLoader>);
 
 impl ScriptSource for LoaderScripts {
     fn fetch_blocking(&self, url: &str) -> Option<FetchedScript> {
         let fetched = self.0.fetch(url, ResourceKind::Script { blocking: true })?;
 
         Some(crate::engine::resource_pipeline::html::fetched_script(&fetched))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A script's time is not taken from what the request has for its own work, and no request
+    /// outlasts its last deadline.
+    #[test]
+    fn a_script_does_not_use_up_the_requests_own_time() {
+        let secs = Duration::from_secs;
+        let start = Instant::now();
+        let mut deadlines = Deadlines::new(start, secs(5), secs(20));
+        assert_eq!(deadlines.script_stopped(start + secs(1)), secs(4), "none started");
+
+        assert_eq!(deadlines.script_starts(start + secs(1)), secs(19));
+        assert_eq!(deadlines.script_stopped(start + secs(11)), secs(4));
+        assert_eq!(deadlines.script_stopped(start + secs(12)), secs(3));
+
+        assert_eq!(deadlines.script_starts(start + secs(12)), secs(8));
+        assert_eq!(deadlines.script_stopped(start + secs(19)), secs(1));
     }
 }

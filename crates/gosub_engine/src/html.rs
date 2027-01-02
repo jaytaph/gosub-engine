@@ -2,6 +2,8 @@
 mod parser;
 pub use parser::read_document_source;
 
+#[cfg(all(feature = "process-isolation", target_os = "linux"))]
+pub(crate) use parser::parse_host;
 pub use parser::parse_main_document_stream;
 pub(crate) use parser::policy_token;
 pub use parser::{

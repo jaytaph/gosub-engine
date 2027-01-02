@@ -762,6 +762,15 @@ fn bound_effects(effects: &mut Vec<Effect>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What a script sent to a renderer came to.
+#[derive(Debug)]
+pub struct ScriptAnswer {
+    /// Console lines, then its value or its error.
+    pub reports: Vec<crate::fork_server::protocol::ScriptReport>,
+    /// It changed the page, which the renderer has not drawn since.
+    pub page_changed: bool,
+}
+
 /// Why a script did not run: the renderer does not hold the tab's page (it replaced one
 /// that crashed or was shut down). Loading it again helps.
 #[derive(Debug)]
@@ -1532,7 +1541,7 @@ impl ResidentRenderer {
         source: &str,
         max_run_ms: u64,
         loader: &dyn RenderResources,
-    ) -> anyhow::Result<Vec<crate::fork_server::protocol::ScriptReport>> {
+    ) -> anyhow::Result<ScriptAnswer> {
         let message = ToRenderer::ExecuteScript {
             tab: tab.to_string(),
             source: source.to_string(),
@@ -1545,7 +1554,10 @@ impl ResidentRenderer {
         if page.summary.no_page {
             return Err(PageNotRetained.into());
         }
-        Ok(page.scripts)
+        Ok(ScriptAnswer {
+            reports: page.scripts,
+            page_changed: page.summary.stale,
+        })
     }
 
     /// The viewport of `tab`'s retained page moved: collect what came into
@@ -1778,11 +1790,12 @@ mod tests {
             rendered(),
         ]);
 
-        let reports = renderer
+        let ScriptAnswer { reports, page_changed } = renderer
             .execute_script("tab", "1", 1000, &NoResources)
             .expect("an answer");
         far.join().expect("the far end");
 
+        assert!(!page_changed);
         let cut = "x".repeat(MAX_SCRIPT_TEXT);
         assert_eq!(
             reports,
@@ -1837,6 +1850,24 @@ mod tests {
 
         assert!(error.is::<PageNotRetained>(), "{error}");
         assert!(!renderer.is_dead());
+    }
+
+    /// A script that changed the page is told from one that did not.
+    #[test]
+    fn a_script_that_changed_the_page_says_so() {
+        let (mut renderer, far) = renderer_answering(vec![FromRenderer::Rendered {
+            summary: PageSummary {
+                stale: true,
+                ..Default::default()
+            },
+            hit_regions: Vec::new(),
+            effects: Vec::new(),
+        }]);
+        let answer = renderer
+            .execute_script("tab", "1", 1000, &NoResources)
+            .expect("an answer");
+        far.join().expect("the far end");
+        assert!(answer.page_changed);
     }
 
     /// A renderer that reports without end is one the broker gives up on.

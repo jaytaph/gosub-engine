@@ -11,6 +11,6 @@
 mod thread;
 
 pub use thread::{
-    fire_event, page_listens, unavailable, DocumentParse, ErrorSink, HostFactory, Lender, ScriptTask, ScriptThread,
-    Scripts, Slot, Task,
+    fire_event, page_listens, unavailable, DocumentParse, ErrorSink, HostFactory, InlinePage, Lender, ScriptAlarm,
+    ScriptTask, ScriptThread, Scripts, Slot, Task,
 };

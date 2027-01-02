@@ -6,8 +6,8 @@ With `js`, `gosub_engine` runs a page's scripts in V8: during the parse inline, 
 inserts, for as long as the document lives (see [Scripts in a tab](#scripts-in-a-tab) and
 [After the parse](#after-the-parse)). `TabCommand::ExecuteScript` runs in the page's global
 scope and answers with `ScriptResult` or `JavaScriptError`. A page that lives in a renderer
-process runs only its parse's scripts, the listeners for the events the parse fires and
-`ExecuteScript` (see
+process runs its parse's scripts, its listeners and `ExecuteScript`, but no timers and no
+requests yet (see
 [In a renderer process](#in-a-renderer-process)). Without `js` the engine links no JavaScript crate
 and no V8; a document still gets its thread (`gosub_script_thread`).
 `gosub_html5` has no JS dependency. The other consumer is the `run-js` component tool
@@ -221,9 +221,12 @@ there. Each call is lent the document by the document half on that thread (see
 
 With process isolation the page lives in a resident renderer, and so do its scripts
 (`fork_server/scripts.rs`). `ToRenderer::Navigate` carries the tab's limits
-(`ScriptSettings`, `None` when JavaScript is off); the renderer gives the document a host
-and parses it with that host and with a `ScriptSource` that fetches through the broker.
-`ToRenderer::ExecuteScript` runs a script in the document a tab shows. What scripts say
+(`ScriptSettings`, `None` when JavaScript is off). The renderer runs the document half the
+broker has for a page of its own (`DocumentState`, in `engine/context/renderer_page.rs`),
+with the page's scripts on its one thread (`gosub_script_thread::InlinePage`) and a
+`ScriptSource` that fetches through the broker.
+`ToRenderer::ExecuteScript` runs a script in the document a tab shows; when it changed the
+page, `PageSummary::stale` says so and the broker asks for the page again. What scripts say
 comes back as `FromRenderer::Script` messages ahead of the closing `Rendered` - console
 lines, errors, a result as JSON text - and the tab worker passes them on as it does for a
 page it parsed itself: console lines on the console stream, the rest as events. They are
@@ -232,13 +235,10 @@ and passed on as data.
 
 Differences from a page parsed in the broker:
 
-- Only the parse's scripts, the listeners for the events the parse fires (readiness,
-  `DOMContentLoaded`, the window's `load`, a script's `load`/`error`) and `ExecuteScript`
-  run there. `load` does not wait for images, none being fetched. No timer fires and no user
-  input reaches a listener. An inserted script with a `src` and an `img` are not fetched,
-  the page's requests are not sent, it has no storage, and what its scripts ask of the tab
-  (`location`, `history`) is only logged. No layout is lent: the viewport reads as empty
-  and computed styles as nothing.
+- No timer or animation frame fires there. `load` does not wait for images, none being
+  fetched for scripts. An inserted script with a `src` and an `img` are not fetched, the
+  page's requests are not sent, it has no storage, and what its scripts ask of the tab
+  (`location`, `history`) is only logged.
 - The renderer has one thread and may start no other, so there is no script thread and
   no watchdog. A script's time limit is the process's alarm
   (`gosub_sandbox::arm_soft_deadline`): its handler asks V8 to end the script, and if the
@@ -294,17 +294,17 @@ call that lends the document to change, and claims it.
   it. After a change the page is laid out again, and drops interaction state and a hover
   target for nodes that are gone. Events are lent the document only when the page has
   scripts.
-- In a renderer process `ExecuteScript` lends nothing yet.
+- A document in a renderer process is lent the same way, by the same code.
 - Setting `document.title` changes the `title` element. The tab's title is read when the
-  navigation commits: a title set later does not reach it.
+  navigation commits: a title set later does not reach it, except from a page in a renderer
+  process, which reports its title with each layout.
 - `document.cookie` is empty and setting it does nothing: the cookie jar does not reach the
   realm yet.
 
 ## Not there yet
 
 - A page in a renderer process, which is where a web page goes with process isolation on
-  (the default on Linux), runs only its parse's scripts, the listeners for the events the
-  parse fires and `ExecuteScript` (see
+  (the default on Linux), has no timers, requests, storage or navigation by script (see
   [In a renderer process](#in-a-renderer-process)).
 - Some properties of elements. The common ones that reflect an attribute are there
   (`gosub_js_dom/src/reflect.rs` has the table); setting one that is not makes a plain JS
