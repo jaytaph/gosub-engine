@@ -243,8 +243,7 @@ reads it as an attacker would.
 Windows sandbox backends but stay off there until those have run in CI; set them explicitly to
 try them. Android has no sandbox backend, so everything runs in-process there. Font systems that
 read font files while shaping (Pango, Skia) get a fresh renderer per render rather than a
-resident one, and only when the embedder opts in. Same-site tabs share a renderer and wait on
-each other's renders. Tiles cross the process boundary as CPU pixels.
+resident one, and only when the embedder opts in. Tiles cross the process boundary as CPU pixels.
 
 
 ## JavaScript

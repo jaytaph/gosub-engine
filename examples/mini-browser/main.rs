@@ -2,8 +2,8 @@
 //!
 //! Every isolation setting is on: the network stack runs in its own sandboxed
 //! process, each image decodes in a throwaway process, and every page is
-//! rendered by a resident renderer (one per site, forked from the fork server
-//! and shared by that site's tabs) — parse, style, layout, paint and
+//! rendered by a resident renderer (one per tab, forked from the fork
+//! server) — parse, style, layout, paint and
 //! rasterization all happen out of process, and the tiles come back as sealed
 //! shared memory. What this window composites was never produced in
 //! this process.
@@ -50,6 +50,7 @@ use softbuffer::Surface;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use tokio::runtime::{Builder, Runtime};
+use tokio::sync::mpsc::UnboundedSender;
 use url::Url;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -162,6 +163,18 @@ fn host_of(url: &str) -> Option<String> {
 
 // ── The application ──────────────────────────────────────────────────────────
 
+/// Passes commands on one after the other, so that a tab switch is not overtaken by the one
+/// before it.
+fn send_in_order() -> UnboundedSender<(TabHandle, TabCommand)> {
+    let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel::<(TabHandle, TabCommand)>();
+    TOKIO_RT.spawn(async move {
+        while let Some((tab, command)) = commands.recv().await {
+            let _ = tab.send(command).await;
+        }
+    });
+    tx
+}
+
 struct BrowserApp {
     engine: GosubEngine<MiniConfig>,
     zone: Zone<MiniConfig>,
@@ -172,6 +185,8 @@ struct BrowserApp {
 
     tabs: Vec<TabState>,
     active: usize,
+    /// Which tabs draw, sent in order and without holding up the window ([`send_in_order`]).
+    switches: UnboundedSender<(TabHandle, TabCommand)>,
 
     window: Option<Arc<Window>>,
     surface: Option<Surface<Arc<Window>, Arc<Window>>>,
@@ -243,8 +258,21 @@ impl BrowserApp {
                     height: h,
                 })
                 .await;
-            let _ = handle.send(TabCommand::ResumeDrawing { fps: 30 }).await;
         });
+    }
+
+    /// Show tab `index`. The others stop drawing, which lets the engine shut their renderers
+    /// down when memory runs short.
+    fn show_tab(&mut self, index: usize) {
+        self.active = index;
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let command = if i == index {
+                TabCommand::ResumeDrawing { fps: 30 }
+            } else {
+                TabCommand::SuspendDrawing
+            };
+            let _ = self.switches.send((tab.handle.clone(), command));
+        }
     }
 
     fn new_tab(&mut self, url: Option<String>) {
@@ -266,7 +294,7 @@ impl BrowserApp {
             });
         }
         self.tabs.push(tab);
-        self.active = self.tabs.len() - 1;
+        self.show_tab(self.tabs.len() - 1);
         self.addr_focused = url.is_empty();
         self.request_redraw();
     }
@@ -281,9 +309,7 @@ impl BrowserApp {
             event_loop.exit();
             return;
         }
-        if self.active >= self.tabs.len() {
-            self.active = self.tabs.len() - 1;
-        }
+        self.show_tab(self.active.min(self.tabs.len() - 1));
         self.request_redraw();
     }
 
@@ -306,7 +332,6 @@ impl BrowserApp {
         let handle = tab.handle.clone();
         TOKIO_RT.spawn(async move {
             let _ = handle.navigate(s).await;
-            let _ = handle.send(TabCommand::ResumeDrawing { fps: 30 }).await;
         });
         self.request_redraw();
     }
@@ -521,7 +546,7 @@ impl ApplicationHandler<UiEvent> for BrowserApp {
                     match button {
                         WinitMouseButton::Left => {
                             if let Some(i) = self.tab_at(pos.x) {
-                                self.active = i;
+                                self.show_tab(i);
                                 self.addr_focused = false;
                             } else if self.in_new_tab_button(pos.x) {
                                 self.new_tab(None);
@@ -814,21 +839,20 @@ fn print_process_tree() {
 }
 
 impl BrowserApp {
-    /// The engine's own view: which resident renderer serves which site, and
-    /// how many tabs each hosts.
+    /// The engine's own view: which resident renderer serves which tab.
     fn print_renderers(&self) {
         println!();
         #[cfg(target_os = "linux")]
         if let Some(pool) = self.engine.renderer_pool() {
             let running = pool.snapshot();
-            println!("resident renderers ({}), one per (zone, site):", running.len());
+            println!("resident renderers ({}), one per tab:", running.len());
             for r in running {
                 println!(
-                    "  pid {} (inside the renderer pid namespace: {})  {}  {} tab(s)",
+                    "  pid {} (inside the renderer pid namespace: {})  {}  tab {}",
                     r.pid,
                     ns_pid(r.pid as u32).unwrap_or_else(|| "?".into()),
                     r.key.site,
-                    r.tabs
+                    r.tab
                 );
             }
             return;
@@ -1013,6 +1037,7 @@ fn main() {
         cookie_store,
         tabs: Vec::new(),
         active: 0,
+        switches: send_in_order(),
         window: None,
         surface: None,
         surface_size: (0, 0),
@@ -1023,7 +1048,9 @@ fn main() {
     for url in &urls {
         app.new_tab(Some(url.clone()));
     }
-    app.active = 0;
+    if !app.tabs.is_empty() {
+        app.show_tab(0);
+    }
 
     println!();
     println!("broker pid {} — watch the tree from outside with:", std::process::id());
