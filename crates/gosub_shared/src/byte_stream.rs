@@ -146,7 +146,7 @@ pub struct ByteStream {
     /// Cached index into `line_starts` from the last `location()` call (lookup hint)
     last_line_idx: std::cell::Cell<usize>,
     /// Cached `(text position, column)` of the last `location()` call. Columns count
-    /// characters, so this resumes counting instead of re-scanning a (possibly very
+    /// UTF-16 units, so this resumes counting instead of re-scanning a (possibly very
     /// long, e.g. minified) line from its start on every call.
     col_cache: std::cell::Cell<(usize, usize)>,
     /// True when the stream is closed (no more data will be added)
@@ -174,6 +174,19 @@ const fn is_continuation(b: u8) -> bool {
 #[inline]
 fn count_chars(bytes: &[u8]) -> usize {
     bytes.iter().filter(|&&b| !is_continuation(b)).count()
+}
+
+/// Number of UTF-16 code units a WTF-8 byte slice takes. Only a 4-byte sequence needs two.
+#[inline]
+fn count_utf16(bytes: &[u8]) -> usize {
+    // Most text is ASCII, and this check is cheaper than the count.
+    if bytes.is_ascii() {
+        return bytes.len();
+    }
+    bytes
+        .iter()
+        .map(|&b| usize::from(!is_continuation(b)) + usize::from(b >= 0xF0))
+        .sum()
 }
 
 /// What follows a run of bytes handed to the transcoder, so a trailing CR can be
@@ -454,18 +467,18 @@ impl ByteStream {
         }
         self.last_line_idx.set(idx);
 
-        // Columns count characters, not bytes, so they must be tallied. Resume from
+        // Columns count UTF-16 units, not bytes, so they must be tallied. Resume from
         // the previous call's position when it lies on the same line (counting back
         // when pos is before it); otherwise count from the line start. Monotonic scans
         // stay amortized O(1) even on a single multi-megabyte (e.g. minified) line.
         let line_start = self.line_starts[idx];
         let (cache_pos, cache_col) = self.col_cache.get();
         let column = if cache_pos >= line_start && cache_pos <= pos {
-            cache_col + count_chars(&self.text[cache_pos..pos])
+            cache_col + count_utf16(&self.text[cache_pos..pos])
         } else if cache_pos > pos && self.line_starts.get(idx + 1).is_none_or(|&next| cache_pos < next) {
-            cache_col - count_chars(&self.text[pos..cache_pos])
+            cache_col - count_utf16(&self.text[pos..cache_pos])
         } else {
-            1 + count_chars(&self.text[line_start..pos])
+            1 + count_utf16(&self.text[line_start..pos])
         };
         self.col_cache.set((pos, column));
 
@@ -987,7 +1000,7 @@ impl ByteStream {
 pub struct Location {
     /// Line number, starting with 1
     pub line: usize,
-    /// Column number, starting with 1
+    /// Column number in UTF-16 code units, starting with 1
     pub column: usize,
     /// Byte offset, starting with 0
     pub offset: usize,
@@ -1173,14 +1186,15 @@ mod test {
 
     #[test]
     fn test_location_at_any_order() {
-        // 'é' is 2 bytes, so columns and offsets differ on line 2.
-        let text = "ab\n\u{e9}x\u{e9}y\nz";
+        // 'é' is 2 bytes, so columns and offsets differ on line 2. The emoji on line 3 is
+        // 4 bytes and 2 columns.
+        let text = "ab\n\u{e9}x\u{e9}y\nz\u{1f600}w";
         let stream = ByteStream::from_str(text, Encoding::UTF8);
         let expected = |pos: usize| {
             let before = &text[..pos];
             let line = before.matches('\n').count() + 1;
             let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-            Location::new(line, text[line_start..pos].chars().count() + 1, pos)
+            Location::new(line, text[line_start..pos].encode_utf16().count() + 1, pos)
         };
         let boundaries: Vec<usize> = (0..=text.len()).filter(|&p| text.is_char_boundary(p)).collect();
 
@@ -1193,6 +1207,23 @@ mod test {
         }
         // Past the end clamps to the end.
         assert_eq!(stream.location_at(100), expected(text.len()));
+    }
+
+    #[test]
+    fn a_character_above_the_bmp_is_two_columns() {
+        let stream = ByteStream::from_str("\u{ffff}\u{10000}x\u{100000}", Encoding::UTF8);
+        let columns: Vec<usize> = [0, 3, 7, 8, 12].iter().map(|&p| stream.location_at(p).column).collect();
+        assert_eq!(columns, vec![1, 2, 4, 5, 7]);
+    }
+
+    /// The position is kept as a number of characters, not of columns.
+    #[test]
+    fn set_encoding_after_a_character_above_the_bmp() {
+        let mut stream = ByteStream::from_str("\u{1f600}abc", Encoding::UTF8);
+        stream.next();
+        stream.set_encoding(Encoding::Latin1);
+        // One character in, which is now the first byte of the emoji
+        assert_eq!(stream.location().column, 2);
     }
 
     #[test]
