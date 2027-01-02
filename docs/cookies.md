@@ -55,7 +55,8 @@ When a navigation fetch completes, the tab worker calls
         Public Suffix List (`psl` crate), so a response from `evil.github.io`
         cannot set a cookie for `github.io`, nor one from `evil.com.np` for
         `np`. A TLD that is not in the list counts as a public suffix; a host
-        such as `localhost` may still name itself.
+        such as `localhost` may still name itself. An IP address may only
+        name itself.
     -   A `Secure` cookie arriving over plain HTTP is dropped.
     -   The `__Secure-` and `__Host-` name prefixes are enforced
         (RFC 6265bis §4.1.3): `__Host-` additionally requires `Path=/` and no
@@ -83,8 +84,8 @@ every filter are sent:
 -   **Not expired** — expired cookies are skipped (and can be physically
     removed via `purge_expired()`, which stores also run on load).
 -   **Domain match** — a cookie with a `Domain` attribute matches that host and
-    its subdomains; a host-only cookie (no `Domain`) matches only the exact
-    origin that set it.
+    its subdomains, and one for an IP address that address only; a host-only
+    cookie (no `Domain`) matches only the exact origin that set it.
 -   **Path match** — RFC 6265 §5.1.4 prefix rules.
 -   **`Secure`** — secure cookies are only sent over HTTPS.
 -   **`SameSite`** — enforced against the request's `SameSiteContext` (next

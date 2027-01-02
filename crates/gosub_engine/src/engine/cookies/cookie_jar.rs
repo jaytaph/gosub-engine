@@ -24,13 +24,22 @@ use psl::Psl as _;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
 use time::{Date, Month, OffsetDateTime};
 use url::Url;
+
+/// Whether `host` domain-matches `domain` (RFC 6265bis §5.1.3), both in lowercase. An IP address
+/// matches only itself: its octets are not labels. `host` is that of an http(s) URL, so an IPv4
+/// address is a dotted quad; an IPv6 address has no dots to match at.
+fn domain_matches(host: &str, domain: &str) -> bool {
+    host == domain || (host.ends_with(&format!(".{domain}")) && host.parse::<Ipv4Addr>().is_err())
+}
 
 /// Returns `true` if `request_host` may set a cookie scoped to `domain`.
 ///
 /// Enforces two RFC 6265 rules:
-/// 1. `domain` must be a registrable-domain suffix of `request_host` (§5.3 step 6).
+/// 1. `domain` must be a registrable-domain suffix of `request_host` (§5.3 step 6). An IP
+///    address may only name itself.
 /// 2. `domain` must be below the public suffix / eTLD of `request_host` (RFC 6265bis §5.7):
 ///    not `"co.uk"` for `foo.co.uk`, nor `"np"` for `foo.com.np`. An unlisted TLD (an
 ///    intranet name) is a public suffix too, but may name itself when it is the host (`localhost`).
@@ -40,7 +49,7 @@ fn is_valid_cookie_domain(request_host: &str, domain: &str) -> bool {
     let dom = domain.cow_to_ascii_lowercase();
 
     // Rule 1: domain must be a registrable-domain suffix of the request host.
-    if req != dom && !req.ends_with(&format!(".{dom}")) {
+    if !domain_matches(&req, &dom) {
         return false;
     }
 
@@ -908,7 +917,7 @@ impl CookieJar for DefaultCookieJar {
                     Some(domain) => {
                         // Domain cookie: case-insensitive match against request host.
                         let d = domain.cow_to_ascii_lowercase();
-                        host_lower == d || host_lower.ends_with(&format!(".{d}"))
+                        domain_matches(&host_lower, &d)
                     }
                     None => {
                         // Host-only cookie: must originate from the exact same origin.
@@ -1466,6 +1475,54 @@ mod tests {
             assert!(is_valid_cookie_domain(host, host), "{host}");
         }
         assert!(!is_valid_cookie_domain("github.io", "github.io"));
+    }
+
+    #[test]
+    fn an_ip_address_may_name_only_itself() {
+        for domain in ["1", "113.1", "0.113.1", "10.0.113.1"] {
+            assert!(!is_valid_cookie_domain("203.0.113.1", domain), "Domain={domain}");
+        }
+        assert!(is_valid_cookie_domain("203.0.113.1", "203.0.113.1"));
+        // Four numbers in front of a name are labels.
+        assert!(is_valid_cookie_domain("203.0.113.1.example.com", "1.example.com"));
+    }
+
+    #[test]
+    fn a_cookie_of_an_ip_address_reaches_no_other_address() {
+        // The URL parser turns every spelling of an address into the dotted one.
+        for host in ["203.0.113.1", "203.0.113.1.", "0xcb.0.113.1", "3405803777"] {
+            for (domain, own) in [("113.1", None), ("0.113.1", None), ("203.0.113.1", Some("id=1"))] {
+                let mut jar = DefaultCookieJar::new();
+                let from = url(&format!("http://{host}/"));
+                jar.store_response_cookies(&from, &headers(&[&format!("id=1; Path=/; Domain={domain}")]), None);
+                assert_eq!(jar.entries.is_empty(), own.is_none(), "{host} set Domain={domain}");
+                let sent = |to: &str| jar.get_request_cookies(&url(to), None, SameSiteContext::SameSite);
+                assert_eq!(
+                    sent("http://203.0.113.1/").as_deref(),
+                    own,
+                    "{host} set Domain={domain}"
+                );
+                assert_eq!(sent("http://10.0.113.1/"), None, "{host} set Domain={domain}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_restored_cookie_on_the_end_of_an_address_is_not_sent() {
+        for domain in ["1", "113.1"] {
+            let mut jar = DefaultCookieJar::new();
+            let mut cookie = stored("id", "1", 0);
+            cookie.domain = Some(domain.to_string());
+            jar.entries.insert("http://203.0.113.1".to_string(), vec![cookie]);
+            jar.enforce_limits();
+            for to in ["http://10.0.113.1/", "http://203.0.113.1/"] {
+                assert_eq!(
+                    jar.get_request_cookies(&url(to), None, SameSiteContext::SameSite),
+                    None,
+                    "Domain={domain}, sent to {to}"
+                );
+            }
+        }
     }
 
     #[test]
