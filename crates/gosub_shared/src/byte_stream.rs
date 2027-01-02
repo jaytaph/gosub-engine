@@ -179,6 +179,10 @@ fn count_chars(bytes: &[u8]) -> usize {
 /// Number of UTF-16 code units a WTF-8 byte slice takes. Only a 4-byte sequence needs two.
 #[inline]
 fn count_utf16(bytes: &[u8]) -> usize {
+    // Most text is ASCII, and this check is cheaper than the count.
+    if bytes.is_ascii() {
+        return bytes.len();
+    }
     bytes
         .iter()
         .map(|&b| usize::from(!is_continuation(b)) + usize::from(b >= 0xF0))
