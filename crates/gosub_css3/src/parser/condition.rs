@@ -39,14 +39,9 @@ impl Css3<'_> {
                         }
                     };
 
-                    let Ok(term) = term else {
-                        self.consume(TokenType::RParen)?;
-                        let res = self.parse_condition(kind.clone())?;
-                        self.consume(TokenType::LParen)?;
-                        return Ok(res);
-                    };
-
-                    list.push(term);
+                    // One unreadable term makes the whole condition unreadable: a media query
+                    // becomes `not all`, a container rule is dropped.
+                    list.push(term?);
                 }
                 TokenType::Function(_) => {
                     let term = self.parse_feature_function(kind.clone())?;
@@ -64,5 +59,53 @@ impl Css3<'_> {
         }
 
         Ok(Node::new(NodeType::Condition { list }, loc))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::media_query::{MediaEnvironment, MediaQueryList};
+    use crate::{Css3, CssOrigin};
+    use gosub_shared::config::ParserConfig;
+
+    /// How many rules are left when `css` is parsed with error recovery, as a page's sheet is.
+    fn rules_kept(css: &str) -> usize {
+        let config = ParserConfig {
+            ignore_errors: true,
+            ..Default::default()
+        };
+        Css3::parse_str(css, config, CssOrigin::Author, "test.css").map_or(0, |sheet| sheet.rules.len())
+    }
+
+    /// Any number of unreadable terms is one query that never matches, and takes no stack per
+    /// term.
+    #[test]
+    fn a_long_run_of_unreadable_terms_is_one_unreadable_query() {
+        let env = MediaEnvironment::default();
+        for term in ["(,)", "(a b)"] {
+            let query = term.repeat(10_000);
+
+            let css = format!("@media {query} {{ a {{ color: red; }} }} b {{ color: blue; }}");
+            let sheet = Css3::parse_str(&css, ParserConfig::default(), CssOrigin::Author, "test.css").expect("parses");
+            let applied: Vec<bool> = sheet.rules.iter().map(|rule| rule.media_matches(&env)).collect();
+            assert_eq!(applied, [false, true], "{term}");
+
+            assert!(!MediaQueryList::parse(&query).expect("a list").matches(&env), "{term}");
+            assert!(MediaQueryList::parse_condition(&query).is_none(), "{term}");
+
+            let css = format!("@container {query} {{ a {{ color: red; }} }} b {{ color: blue; }}");
+            assert_eq!(rules_kept(&css), 1, "{term}");
+        }
+    }
+
+    /// A `@container` rule with an unreadable term is dropped, block and all; the next one stays.
+    #[test]
+    fn an_unreadable_container_term_drops_only_its_rule() {
+        for prelude in ["(,)", "(,)(min-width: 1px)", "card (min-width: 1px) and (a b)"] {
+            let css = format!("@container {prelude} {{ a {{ color: red; }} }} b {{ color: blue; }}");
+            assert_eq!(rules_kept(&css), 1, "{prelude}");
+        }
+        // A `(` that stays open takes the rest of the sheet.
+        assert_eq!(rules_kept("w {} @container (,) ( { x {} } y {} z {}"), 1);
     }
 }
