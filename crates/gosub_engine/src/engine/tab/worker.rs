@@ -2367,16 +2367,6 @@ impl<C: RenderConfiguration> TabWorker<C> {
             TabCommand::SuspendDrawing => {
                 self.runtime.drawing_enabled = false;
                 self.context.set_shown(false);
-                // The tabs on screen look at the memory limit as they draw; this may be the last.
-                // A little later, when a switch to another tab has come through too.
-                #[cfg(all(feature = "process-isolation", target_os = "linux"))]
-                if let Some(pool) = self.zone_context.engine_context.renderer_pool.get() {
-                    let pool = Arc::clone(pool);
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                        pool.enforce_memory_limit();
-                    });
-                }
                 ControlFlow::Continue
             }
             TabCommand::CancelNavigation => {
@@ -2566,6 +2556,13 @@ impl<C: RenderConfiguration> TabWorker<C> {
         let current = self.context.remote_epoch();
         #[cfg(not(all(feature = "process-isolation", target_os = "linux")))]
         let current = epoch;
+
+        // The script may have found the page gone. A tab on screen loads it again now, a hidden
+        // one when it is shown.
+        #[cfg(all(feature = "process-isolation", target_os = "linux"))]
+        if self.runtime.drawing_enabled && self.context.reload_lost_remote_page() {
+            self.runtime.dirty = true;
+        }
 
         self.remote_script_done.insert(seq, (epoch, result));
         for result in take_ready(&mut self.remote_script_done, &mut self.remote_script_published, current) {

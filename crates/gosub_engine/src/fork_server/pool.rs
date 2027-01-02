@@ -268,9 +268,26 @@ impl RendererPool {
         }
     }
 
+    /// Look at the memory limit every two seconds, on a thread that ends with the pool. The tabs
+    /// on screen look at it as they draw; with every tab hidden nothing else does.
+    pub fn watch_memory(self: &Arc<Self>) {
+        let pool = Arc::downgrade(self);
+        let watch = move || loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let Some(pool) = pool.upgrade() else { return };
+            pool.enforce_memory_limit();
+        };
+        if let Err(e) = std::thread::Builder::new()
+            .name("gosub-renderer-memory".into())
+            .spawn(watch)
+        {
+            log::warn!("could not start the thread that watches the renderers' memory: {e}");
+        }
+    }
+
     /// Shut down the renderers of the tabs hidden longest while all together use more than the
     /// limit. Not one that is in use, nor that of a tab on screen. Looks once a second.
-    pub(crate) fn enforce_memory_limit(&self) {
+    fn enforce_memory_limit(&self) {
         if !due(&self.last_limit_check, Duration::from_secs(1)) {
             return;
         }

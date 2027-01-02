@@ -228,8 +228,8 @@ the sheet, as referrer.
 
 **Works, on Linux.** Untrusted parsing and rendering run in sandboxed child processes of the
 embedder's process (the broker): a network process, a cookie vault, a localStorage process, a
-throwaway process per decoded image, and a fork server that forks one resident renderer per (zone,
-site). They are on by default on Linux for an embedder that calls
+throwaway process per decoded image, and a fork server that forks one resident renderer per
+tab. They are on by default on Linux for an embedder that calls
 `child_process::dispatch_with::<C>()` (plain `dispatch()` cannot run the fork server);
 `security.process_isolation` and the five `security.*` settings under it turn them off or on one by
 one. The renderers also need a tile rasterizer from the embedder's configuration
