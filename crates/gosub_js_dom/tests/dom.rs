@@ -227,22 +227,56 @@ fn siblings_end_in_null_and_element_siblings_skip_other_nodes() {
 }
 
 /// A sibling walk takes the links between siblings, not a search of the parent's children.
+///
+/// Times 16 walks over a short list against one over a list 16 times as long. Linear, they take
+/// the same time, also on a busy machine, where a limit in seconds fails.
 #[test]
 fn a_sibling_walk_is_linear() {
-    let html = format!("<body>{}</body>", "<i></i>x".repeat(25000));
-    let started = std::time::Instant::now();
-    check(
-        &html,
-        &[
-            "const walk = (from, step) => { let n = 0; for (let k = from; k; k = k[step]) n++; return n; }; true",
-            "walk(document.body.lastChild, 'previousSibling') === 50000",
-            "walk(document.body.firstChild, 'nextSibling') === 50000",
-            "walk(document.body.lastElementChild, 'previousElementSibling') === 25000",
-            "walk(document.body.firstElementChild, 'nextElementSibling') === 25000",
-        ],
-    );
-    let took = started.elapsed();
-    assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+    const SHORT: usize = 1250;
+    const TIMES: usize = 16;
+
+    let realm_with = |elements: usize| {
+        let doc = parse(&format!("<body>{}</body>", "<i></i>x".repeat(elements)));
+        let mut realm = realm();
+        realm.enter(|s| {
+            if s.try_catch(|s| gosub_js_dom::install::<V8>(s, doc)).is_err() {
+                panic!("install failed");
+            }
+        });
+        realm
+    };
+    let mut short = realm_with(SHORT);
+    let mut long = realm_with(SHORT * TIMES);
+
+    for (from, step, per_element) in [
+        ("lastChild", "previousSibling", 2),
+        ("firstChild", "nextSibling", 2),
+        ("lastElementChild", "previousElementSibling", 1),
+        ("firstElementChild", "nextElementSibling", 1),
+    ] {
+        let script = |walks: usize| {
+            format!(
+                "(() => {{ let n = 0; for (let i = 0; i < {walks}; i++) \
+                 for (let k = document.body.{from}; k; k = k.{step}) n++; return n; }})() === {}",
+                SHORT * TIMES * per_element
+            )
+        };
+        let (many, one) = (script(TIMES), script(1));
+        let time = |realm: &mut <V8 as Runtime>::Realm, script: &str| {
+            let started = std::time::Instant::now();
+            realm.enter(|s| run(s, script));
+            started.elapsed()
+        };
+        let (mut took_short, mut took_long) = (std::time::Duration::MAX, std::time::Duration::MAX);
+        for _ in 0..3 {
+            took_short = took_short.min(time(&mut short, &many));
+            took_long = took_long.min(time(&mut long, &one));
+        }
+        assert!(
+            took_long < took_short * 4,
+            "{step}: {took_short:?} over short lists, {took_long:?} over a long one"
+        );
+    }
 }
 
 #[test]
