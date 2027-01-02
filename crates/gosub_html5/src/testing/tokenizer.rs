@@ -10,7 +10,7 @@ use gosub_shared::attributes::Attributes;
 use gosub_shared::byte_stream::{ByteStream, Config, Encoding, Location};
 use gosub_shared::types::Result;
 use lazy_static::lazy_static;
-use regex::{Captures, Regex};
+use regex::Regex;
 use serde::{
     de::{Error, Unexpected},
     Deserialize, Deserializer,
@@ -190,21 +190,27 @@ impl TestSpec {
         }
 
         for state in states {
+            // Only UTF-16 input can hold a lone surrogate
+            let encoding = if self.double_escaped {
+                Encoding::UTF16LE
+            } else {
+                Encoding::UTF8
+            };
             let mut stream = ByteStream::new(
-                Encoding::UTF8,
+                encoding,
                 Some(Config {
                     cr_lf_as_one: true,
                     replace_cr_as_lf: true,
                     replace_high_ascii: false,
                 }),
             );
-            let input = if self.double_escaped {
-                from_utf16_lossy(&self.input)
+            if self.double_escaped {
+                let bytes: Vec<u8> = unescape(&self.input).into_iter().flat_map(u16::to_le_bytes).collect();
+                stream.read_from_bytes(&bytes).unwrap();
             } else {
-                self.input.to_string()
-            };
-            stream.read_from_str(input.as_str(), None);
-            stream.close();
+                stream.read_from_str(&self.input, None);
+                stream.close();
+            }
 
             let builder = TokenizerBuilder {
                 stream,
@@ -284,7 +290,9 @@ impl TestSpec {
     }
 
     fn escape(&self, token: &Token) -> Token {
-        let escape = from_utf16_lossy;
+        // A token's text is a `String`, so the tokenizer gives U+FFFD for a lone surrogate where
+        // the fixture has the surrogate itself (GOS-1226).
+        let escape = |text: &str| String::from_utf16_lossy(&unescape(text));
 
         if !self.double_escaped {
             return token.to_owned();
@@ -356,24 +364,23 @@ pub enum FixtureFile {
     },
 }
 
-#[must_use]
-pub fn from_utf16_lossy(input: &str) -> String {
-    // TODO: Maybe use String::from_utf8_lossy(input.as_bytes()).into() instead
-    // https://doc.rust-lang.org/std/string/struct.String.html#method.from_utf8_lossy
-
+/// The UTF-16 code units of a double-escaped string: each `\uXXXX` is one unit, so a surrogate
+/// pair stays a pair and a lone surrogate is kept.
+fn unescape(input: &str) -> Vec<u16> {
     lazy_static! {
         static ref RE: Regex = Regex::new(r"\\u([0-9a-fA-F]{4})").unwrap();
     }
 
-    RE.replace_all(input, |cap: &Captures| {
-        let n = u16::from_str_radix(&cap[1], 16).unwrap();
-        // There are UTF-16 characters that the following will not decode into UTF-8, so we might
-        // be dropping characters when a DecodeUtf16Error error is encountered.
-        std::char::decode_utf16([n])
-            .filter_map(std::result::Result::ok)
-            .collect::<String>()
-    })
-    .to_string()
+    let mut units = Vec::with_capacity(input.len());
+    let mut at = 0;
+    for cap in RE.captures_iter(input) {
+        let escape = cap.get(0).unwrap();
+        units.extend(input[at..escape.start()].encode_utf16());
+        units.push(u16::from_str_radix(&cap[1], 16).unwrap());
+        at = escape.end();
+    }
+    units.extend(input[at..].encode_utf16());
+    units
 }
 
 pub fn fixture_from_filename(filename: &str) -> Result<FixtureFile> {
@@ -535,5 +542,13 @@ mod tests {
 
         let test = parse(input);
         assert!(test.double_escaped);
+    }
+
+    #[test]
+    fn unescape_keeps_surrogates() {
+        assert_eq!(unescape(r"a\uD800b"), [0x61, 0xD800, 0x62]);
+        assert_eq!(unescape(r"\uDFFF"), [0xDFFF]);
+        assert_eq!(unescape(r"\uD83D\uDE00"), [0xD83D, 0xDE00]);
+        assert_eq!(unescape("\u{e9}"), [0xE9]);
     }
 }
