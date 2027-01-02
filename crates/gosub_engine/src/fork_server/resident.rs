@@ -365,10 +365,14 @@ pub(super) fn stream_rendered(
                 page_y,
                 layer_id,
                 hash,
+                opacity,
+                anchor,
             } => link
-                .send(&FromRenderer::TileUnchanged(unchanged_header(
-                    *page_x, *page_y, *layer_id, *hash,
-                )))
+                .send(&FromRenderer::TileUnchanged(TileHeader {
+                    opacity: *opacity,
+                    anchor: (*anchor).into(),
+                    ..unchanged_header(*page_x, *page_y, *layer_id, *hash)
+                }))
                 .is_ok(),
             RenderedTile::Fresh { tile, hash } => {
                 let gosub_render_pipeline::common::texture::TilePixels::Cpu(bytes) = &tile.pixels else {

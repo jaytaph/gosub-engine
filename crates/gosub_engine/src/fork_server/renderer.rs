@@ -89,13 +89,16 @@ pub enum RenderedTile {
     /// Rasterized here; its pixels must be shipped.
     Fresh { tile: BakedTile, hash: u64 },
     /// The broker already holds this tile's pixels: nothing was rasterized
-    /// and nothing travels but the identity. The broker fills the physical
-    /// dimensions from what it kept - the renderer never produced them.
+    /// and nothing travels but the identity and how its layer is composited, which the
+    /// hash does not cover. The broker fills the physical dimensions from what it kept -
+    /// the renderer never produced them.
     Unchanged {
         page_x: f64,
         page_y: f64,
         layer_id: u64,
         hash: u64,
+        opacity: f32,
+        anchor: gosub_interface::render::backend::TileAnchor,
     },
 }
 
@@ -206,6 +209,8 @@ impl TileShipper {
                     page_y: tile.page_y,
                     layer_id: tile.layer_id,
                     hash,
+                    opacity: tile.opacity,
+                    anchor: tile.anchor,
                 },
             });
         }

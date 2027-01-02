@@ -533,9 +533,11 @@ pub(crate) fn drive_render_exchange<M: RenderStream>(
             // a page problem, so fail the render rather than paper over a
             // hole in the page.
             RenderEvent::TileUnchanged(header) => {
-                let Some(kept) = known_tiles.get(header.content_hash) else {
+                let Some(mut kept) = known_tiles.get(header.content_hash) else {
                     anyhow::bail!("renderer skipped a tile we do not have (hash {})", header.content_hash);
                 };
+                // the same pixels, in a layer that may be composited another way by now
+                (kept.opacity, kept.anchor) = (header.opacity, header.anchor);
                 received.push(PageTile::Reused { header, kept });
             }
             RenderEvent::Rendered {
@@ -844,9 +846,8 @@ impl PageTile {
     /// the `Bytes` owner (`Bytes::from_owner`), so the compositor blends
     /// straight out of the renderer's sealed pages.
     pub fn into_cached_tile(self) -> gosub_interface::render::backend::CachedTile {
-        // A reused tile's header is the renderer's `TileUnchanged` placeholder:
-        // what the tile looks like, its opacity and anchor included, is what
-        // this side kept from the fresh one.
+        // A reused tile's header has no size or format: those are what this side kept
+        // from the fresh one. `kept` has the opacity and anchor the header brought.
         let (header, width, height, format, pixels, opacity, anchor) = match self {
             PageTile::Fresh { header, mapping } => {
                 let (w, h, f, o, a) = (
@@ -2255,6 +2256,35 @@ mod tests {
         }
     }
 
+    /// A tile the broker has comes back in a layer with another opacity: the pixels are the
+    /// kept ones, the opacity is the new one.
+    #[test]
+    fn an_unchanged_tile_takes_its_layers_opacity() {
+        let mut memory = TileMemory::default();
+        memory.replace_with([(42, kept(4))]);
+        let header = TileHeader {
+            page_x: 0.0,
+            page_y: 0.0,
+            layer_id: 7,
+            width: 0,
+            height: 0,
+            format: TileWireFormat::Rgba8,
+            content_hash: 42,
+            opacity: 0.25,
+            anchor: TileWireAnchor::Fixed,
+        };
+        let (mut renderer, far) = renderer_answering(vec![FromRenderer::TileUnchanged(header), rendered()]);
+        let page = renderer
+            .scroll("tab", (0.0, 0.0), &NoResources, &memory)
+            .expect("a pass");
+        far.join().expect("the far end");
+
+        let (hash, tile) = page.tiles[0].keep();
+        assert_eq!((hash, tile.opacity), (42, 0.25));
+        assert!(matches!(tile.anchor, TileWireAnchor::Fixed));
+        assert_eq!(tile.pixels.len(), 4);
+    }
+
     /// A pass that evicts nothing cannot grow a tab past its budget: the
     /// oldest tiles go, and the renderer is simply not told it has them.
     #[test]
@@ -2550,8 +2580,7 @@ mod tests {
         );
     }
 
-    /// A reused tile keeps the opacity and anchor it was shipped with; the
-    /// `TileUnchanged` header carries only placeholders for them.
+    /// A reused tile is composited as its [`KeptTile`] says.
     #[test]
     fn a_reused_tile_keeps_its_opacity_and_anchor() {
         let placeholder = TileHeader {

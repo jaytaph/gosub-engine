@@ -1645,4 +1645,30 @@ style=\"width:100px;height:40px\"></body>",
         });
     }
 
+    /// A script fades an element: its pixels are the ones the broker has, its opacity is not.
+    #[test]
+    fn a_faded_tile_the_broker_has_says_its_opacity() {
+        let style = |opacity: f32| format!("opacity:{opacity};height:100px;background:red");
+        let html = format!("<body style='margin:0'><div id=a style='{}'>x</div></body>", style(0.5));
+        let (mut page, _) = page_at(&html, 1.0);
+        page.rasterize_with(Box::new(Solid));
+        let first = page.render(Some((0.0, 0.0)), &HashSet::new());
+        let known: HashSet<u64> = first
+            .tiles
+            .iter()
+            .map(|tile| match tile {
+                RenderedTile::Fresh { hash, .. } | RenderedTile::Unchanged { hash, .. } => *hash,
+            })
+            .collect();
+        let node = page.doc().node_by_named_id("a").expect("#a");
+        script_sets(&mut page, node, "style", &style(0.75));
+        let again = page.media_landed((0.0, 0.0), &known).pass;
+        assert!(
+            again
+                .tiles
+                .iter()
+                .any(|tile| matches!(tile, RenderedTile::Unchanged { opacity, .. } if *opacity == 0.75)),
+            "a tile of the element, by its hash"
+        );
+    }
 }
