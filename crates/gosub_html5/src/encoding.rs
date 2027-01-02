@@ -53,9 +53,13 @@ pub fn sniff_encoding(bytes: &[u8]) -> (Encoding, Confidence) {
     (encoding, Confidence::Tentative)
 }
 
-/// Whether `bytes` have something that may be a `<meta charset>`.
+/// Whether `bytes` have something that may be a `<meta>` with a declaration. It looks for the names
+/// of the attributes: a value may be written with character references, a name may not.
 fn may_declare_encoding(bytes: &[u8]) -> bool {
-    find_ignore_case(bytes, b"<meta").is_some_and(|at| find_ignore_case(&bytes[at..], b"charset").is_some())
+    find_ignore_case(bytes, b"<meta").is_some_and(|at| {
+        let rest = &bytes[at..];
+        find_ignore_case(rest, b"charset").is_some() || find_ignore_case(rest, b"http-equiv").is_some()
+    })
 }
 
 /// Where the first `needle` in `bytes` starts, in any ASCII case

@@ -96,19 +96,28 @@ fn text_is_decoded(bytes: &[u8], text: &str) {
     assert!(tree.contains(text), "{text} not in {tree}");
 }
 
-/// A declaration after text that was decoded in another encoding starts the parse again, so
-/// that text is right as well.
-#[test]
-fn a_late_declaration_changes_the_text_before_it() {
-    let padding = "x".repeat(2 * PRESCAN_BYTES);
-    let mut bytes = b"<title>\xb1\xe6\xea</title><!--".to_vec();
-    bytes.extend_from_slice(padding.as_bytes());
-    bytes.extend_from_slice(b"--><meta charset=iso-8859-2><p>\xbf\xf3\xb3w</p>");
+/// A page that is taken for UTF-8, until `meta` after the prescan declares iso-8859-2. Its title
+/// and its text are the same two bytes.
+fn parse_late_declaration(meta: &str) -> (Encoding, String) {
+    let html = format!(
+        "<title>\u{E9}</title><!--{}-->{meta}<p>\u{E9}</p>",
+        "x".repeat(2 * PRESCAN_BYTES)
+    );
+    assert_eq!(sniff_encoding(html.as_bytes()).0, Encoding::UTF8);
+    parse(html.as_bytes())
+}
 
-    let (encoding, tree) = parse(&bytes);
+/// A declaration after text that was decoded in another encoding starts the parse again, so
+/// that text is right as well. Only the value of an attribute can have character references, so
+/// `charset` in a `content` may not be there as such.
+#[test_case("<meta charset=iso-8859-2>"; "charset")]
+#[test_case("<meta http-equiv=content-type content='text/html; charset=iso-8859-2'>"; "content")]
+#[test_case("<meta http-equiv=content-type content='char&#115;et=iso-8859-2'>"; "character reference")]
+fn a_late_declaration_changes_the_text_before_it(meta: &str) {
+    let (encoding, tree) = parse_late_declaration(meta);
     assert_eq!(encoding, Encoding::for_label("iso-8859-2").unwrap());
-    assert!(tree.contains("\u{105}\u{107}\u{119}"), "{tree}");
-    assert!(tree.contains("\u{17C}\u{F3}\u{142}w"), "{tree}");
+    assert_eq!(tree.matches("\u{102}\u{160}").count(), 2, "{tree}");
+    assert!(!tree.contains('\u{E9}'), "{tree}");
 }
 
 /// The replacement encoding reads no byte as it is, so an ASCII page changes as well.
