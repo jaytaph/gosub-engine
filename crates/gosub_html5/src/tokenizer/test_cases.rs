@@ -12,7 +12,7 @@ use test_case::test_case;
 #[test_case("test2.test")]
 #[test_case("test3.test")]
 #[test_case("test4.test")]
-// #[test_case("unicodeCharsProblematic.test")]
+#[test_case("unicodeCharsProblematic.test")]
 #[test_case("unicodeChars.test")]
 // #[test_case("xmlViolation.test")]
 fn tokenization(filename: &str) {
@@ -47,5 +47,6 @@ mod tests {
         tokenization("numericEntities.test");
         tokenization("pendingSpecChanges.test");
         tokenization("unicodeChars.test");
+        tokenization("unicodeCharsProblematic.test");
     }
 }
