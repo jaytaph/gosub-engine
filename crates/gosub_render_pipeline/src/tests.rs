@@ -7078,6 +7078,29 @@ mod rendertree_from_engine {
         assert_eq!((width(&tree, "line"), width(&tree, "block")), (900.0, 900.0));
     }
 
+    /// A page whose root is not rendered has no boxes, and a resize that only recomputes geometry
+    /// leaves it at that; also on a layouter that laid out another page before.
+    #[test]
+    fn an_unrendered_root_survives_a_relayout() {
+        use crate::common::geo::Dimension;
+        use crate::layouter::taffy::TaffyLayouter;
+        use crate::layouter::CanLayout as _;
+
+        let hidden = r#"<html style="display: none"><body>x</body></html>"#;
+        for earlier in [None, Some("<html><body>x</body></html>")] {
+            let mut layouter = TaffyLayouter::new();
+            if let Some(html) = earlier {
+                layouter.layout(parse_to_rendertree(html), Some(Dimension::new(800.0, 600.0)), 1.0);
+            }
+            let doc = html_compile::<Config>(hidden);
+            let mut rt = RenderTree::new(Arc::new(GosubDocumentAdapter::<Config>::new(Arc::new(doc))));
+            assert!(rt.parse().is_err(), "the root is rendered");
+            let mut tree = layouter.layout(rt, Some(Dimension::new(800.0, 600.0)), 1.0);
+            layouter.relayout(&mut tree, Some(Dimension::new(900.0, 600.0)));
+            assert!(tree.arena.is_empty());
+        }
+    }
+
     /// A resize that moves a rebased box without resizing it keeps the tree, and the box still
     /// lands where its insets put it at the new size.
     #[test]

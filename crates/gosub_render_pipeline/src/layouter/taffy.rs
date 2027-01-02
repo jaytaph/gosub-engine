@@ -523,7 +523,9 @@ impl std::ops::DerefMut for SendTaffyTree {
 /// Layouter structure that uses taffy as layout engine
 pub struct TaffyLayouter {
     tree: SendTaffyTree,
-    root_id: TaffyNodeId,
+    /// Root node of `tree`; `None` until a tree is built, and for a page without a rendered root
+    /// (`html { display: none }`).
+    root_id: Option<TaffyNodeId>,
     layout_taffy_mapping: HashMap<LayoutElementId, TaffyNodeId>,
     /// Maps each layout element that lives inside an anonymous flex container to that
     /// container's taffy node id. The anonymous container exists in the taffy tree (between
@@ -816,7 +818,7 @@ impl TaffyLayouter {
     ) -> Self {
         Self {
             tree: SendTaffyTree(TaffyTree::new()),
-            root_id: TaffyNodeId::new(0),
+            root_id: None,
             layout_taffy_mapping: HashMap::new(),
             anon_container_map: HashMap::new(),
             empty_lines: HashSet::new(),
@@ -866,7 +868,9 @@ impl TaffyLayouter {
     }
 
     pub fn print_tree(&mut self) {
-        self.tree.print_tree(self.root_id);
+        if let Some(root_id) = self.root_id {
+            self.tree.print_tree(root_id);
+        }
     }
 }
 
@@ -880,6 +884,8 @@ impl CanLayout for TaffyLayouter {
     ) -> LayoutTree {
         let Some(root_id) = render_tree.root_id else {
             log::error!("Render tree has no root node; was parse() called? Returning empty layout.");
+            // The root of an earlier page is not this layout's.
+            self.root_id = None;
             return LayoutTree {
                 render_tree,
                 arena: HashMap::new(),
@@ -1096,17 +1102,22 @@ impl TaffyLayouter {
             None => Size::MAX_CONTENT,
         };
 
+        // Taffy panics on a node it does not hold.
+        let Some(taffy_root_id) = self.root_id else {
+            return (Vec::new(), HashMap::new());
+        };
+
         self.reindent_words();
-        if let Err(e) = self.compute_taffy(self.root_id, size) {
+        if let Err(e) = self.compute_taffy(taffy_root_id, size) {
             log::error!("Failed to compute taffy layout: {:?}", e);
             return (Vec::new(), HashMap::new());
         }
         if self.unindent_broken_words(layout_tree) {
-            if let Err(e) = self.compute_taffy(self.root_id, size) {
+            if let Err(e) = self.compute_taffy(taffy_root_id, size) {
                 log::warn!("Failed to lay out again after taking an indent off: {:?}", e);
             }
         }
-        self.align_baselines(layout_tree, self.root_id, size);
+        self.align_baselines(layout_tree, taffy_root_id, size);
 
         // Convert to the box-model tree so the rest of the pipeline is layout-engine agnostic.
         let root_id = layout_tree.root_id;
@@ -2489,7 +2500,7 @@ impl TaffyLayouter {
         // Our renderer handles DPR scaling itself via ceil(width) * dpr, so we disable
         // taffy's rounding here.
         self.tree.disable_rounding();
-        self.root_id = TaffyNodeId::new(0); // Will be filled in later
+        self.root_id = None; // Will be filled in later
         self.layout_taffy_mapping.clear();
         self.anon_container_map.clear();
         self.empty_lines.clear();
@@ -2527,7 +2538,7 @@ impl TaffyLayouter {
         };
 
         layout_tree.root_id = layout_element_root_id;
-        self.root_id = taffy_root_id;
+        self.root_id = Some(taffy_root_id);
 
         layout_tree
     }
