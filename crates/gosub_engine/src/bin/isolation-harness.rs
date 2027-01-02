@@ -243,6 +243,7 @@ fn main() {
         "engine-renderer-cache-disabled" => with_font_backend!(engine_renderer_cache_disabled),
         "engine-renderer-reload-media" => with_font_backend!(engine_renderer_reload_media),
         "engine-remote-title" => with_font_backend!(engine_remote_title),
+        "engine-remote-favicon" => with_font_backend!(engine_remote_favicon),
         "engine-remote-stand-in-title" => with_font_backend!(engine_remote_stand_in_title),
         "engine-internal-pages" => with_font_backend!(engine_internal_pages),
         "engine-gpu-backend-parses" => with_font_backend!(engine_gpu_backend_parses),
@@ -8681,6 +8682,199 @@ fn engine_remote_title<F: FontSystem + Default>() -> i32 {
                 }
             }
             println!("a title reported during a traversal stays with its own entry");
+            engine.close_zone(zone).await;
+            let _ = engine.shutdown().await;
+            0
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        eprintln!("the renderer process exists only on Linux");
+        2
+    }
+}
+
+/// The user leaves a remotely rendered page while its first render still waits for a stylesheet,
+/// so the page's icon is reported when the next navigation is under way. The next page has no
+/// icon and must not be given that one.
+fn engine_remote_favicon<F: FontSystem + Default>() -> i32 {
+    println!("font backend: {}", std::any::type_name::<F>());
+    #[cfg(target_os = "linux")]
+    {
+        use gosub_config::settings::Setting;
+        use gosub_engine::events::{EngineEvent, NavigationEvent, TabCommand};
+
+        use gosub_engine::GosubEngine;
+        use gosub_interface::font_system::Confinement;
+        use gosub_render_pipeline::render::backends::null::NullBackend;
+        use gosub_render_pipeline::render::DefaultCompositor;
+
+        if !matches!(F::confinement(), Confinement::Full) {
+            eprintln!("engine-remote-favicon needs a Full-tier font system");
+            return 2;
+        }
+        const TRIES: usize = 5;
+        const SLOW: std::time::Duration = std::time::Duration::from_secs(1);
+        let left = "<html><head><link rel=stylesheet href=/css><link rel=icon href=/icon></head><body><p>text</p></body></html>";
+        let next = "<html><body><p>text</p></body></html>";
+        // Two servers: one answers its requests one by one, delays included.
+        let (Ok(left_port), Ok(next_port)) = (
+            serve_routes(vec![
+                (
+                    "/left",
+                    "text/html",
+                    left.as_bytes().to_vec(),
+                    std::time::Duration::ZERO,
+                ),
+                ("/css", "text/css", b"p { color: gray }".to_vec(), SLOW),
+                ("/icon", "image/png", b"LEFT".to_vec(), SLOW),
+            ]),
+            serve_routes(vec![
+                (
+                    "/next",
+                    "text/html",
+                    next.as_bytes().to_vec(),
+                    std::time::Duration::ZERO,
+                ),
+                (
+                    "/file",
+                    "application/octet-stream",
+                    b"file".to_vec(),
+                    std::time::Duration::ZERO,
+                ),
+            ]),
+        ) else {
+            eprintln!("could not start the test servers");
+            return 1;
+        };
+        let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("could not build a runtime: {e}");
+                return 1;
+            }
+        };
+        runtime.block_on(async move {
+            let compositor = Arc::new(DefaultCompositor::default());
+            let mut engine: GosubEngine<TileConfig<F>> =
+                GosubEngine::new(None, Arc::new(NullBackend::new()), Arc::clone(&compositor));
+            if let Err(e) = engine.settings().set("security.renderer_process", Setting::Bool(true)) {
+                eprintln!("could not enable the renderer process: {e}");
+                return 1;
+            }
+            let Ok(run) = engine.start() else {
+                eprintln!("engine failed to start");
+                return 1;
+            };
+            tokio::spawn(run);
+            if engine.renderer_pool().is_none() {
+                if !cfg!(feature = "cairo-tiles") {
+                    eprintln!("no forked rasterizer compiled in (engine feature `cairo-tiles`); nothing to spawn");
+                    return 2;
+                }
+                // The pages would be rendered in process instead.
+                eprintln!("the renderer process did not start");
+                return 1;
+            }
+            let mut events = engine.subscribe_events();
+            let Ok(mut zone) = engine.zone_builder().create() else {
+                eprintln!("could not create a zone");
+                return 1;
+            };
+            let Ok(tab) = zone.tab_builder().create().await else {
+                eprintln!("could not create a tab");
+                return 1;
+            };
+            let _ = tab
+                .send(TabCommand::SetViewport {
+                    x: 0,
+                    y: 0,
+                    width: 1280,
+                    height: 720,
+                })
+                .await;
+            let _ = tab.send(TabCommand::ResumeDrawing { fps: 30 }).await;
+
+            // A draw and the user's navigation are both due when the stylesheet comes in, and the
+            // tab takes either first; only the navigation first is the case to check.
+            for attempt in 1..=TRIES {
+                for (url, stay) in [
+                    (format!("http://127.0.0.1:{left_port}/left"), SLOW / 3),
+                    (format!("http://127.0.0.1:{next_port}/next"), SLOW * 2),
+                ] {
+                    if tab.navigate(url.clone()).await.is_err() {
+                        eprintln!("navigate to {url} failed");
+                        return 1;
+                    }
+                    let mut until = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+                    let mut loaded = false;
+                    loop {
+                        match tokio::time::timeout_at(until, events.recv()).await {
+                            Ok(Ok(EngineEvent::Navigation {
+                                event: NavigationEvent::Finished { url: shown, .. },
+                                ..
+                            })) if shown.as_str() == url => {
+                                loaded = true;
+                                until = tokio::time::Instant::now() + stay;
+                            }
+                            Ok(Ok(EngineEvent::FavIconChanged { .. })) if loaded => {
+                                eprintln!("try {attempt}: the icon of the page that was left came in at {url}");
+                                return 1;
+                            }
+                            Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                            Err(_) if loaded => break,
+                            _ => {
+                                eprintln!("try {attempt}: {url} did not load");
+                                return 1;
+                            }
+                        }
+                    }
+                }
+            }
+            println!("the icon of a page that was left does not reach the next one");
+
+            // The page that stays gets its icon, also when the user left for a download.
+            for download in [false, true] {
+                if tab
+                    .navigate(format!("http://127.0.0.1:{left_port}/left"))
+                    .await
+                    .is_err()
+                {
+                    eprintln!("navigate back failed");
+                    return 1;
+                }
+                if download {
+                    tokio::time::sleep(SLOW / 3).await;
+                    if tab
+                        .navigate(format!("http://127.0.0.1:{next_port}/file"))
+                        .await
+                        .is_err()
+                    {
+                        eprintln!("navigate to the download failed");
+                        return 1;
+                    }
+                }
+                let mut offered = !download;
+                let mut icon = None;
+                let seen = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while !offered || icon.is_none() {
+                        match events.recv().await {
+                            Ok(EngineEvent::FavIconChanged { favicon, .. }) => icon = Some(favicon),
+                            Ok(EngineEvent::DownloadRequested { .. }) => offered = true,
+                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(_) => return,
+                        }
+                    }
+                })
+                .await;
+                if seen.is_err() || !offered || icon.as_deref() != Some(b"LEFT") {
+                    eprintln!(
+                        "no icon for the page that is shown (download: {download}, offered: {offered}): {icon:?}"
+                    );
+                    return 1;
+                }
+            }
+            println!("the page that is shown gets its icon");
             engine.close_zone(zone).await;
             let _ = engine.shutdown().await;
             0

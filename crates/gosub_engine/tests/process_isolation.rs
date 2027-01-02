@@ -1419,6 +1419,24 @@ fn a_remote_page_titles_its_history_entry() {
     );
 }
 
+/// The icon of a page that was left before its first remote render came in does not land on the
+/// next page.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_remote_page_that_was_left_does_not_set_the_next_ones_icon() {
+    let out = run("engine-remote-favicon");
+    if out.status.code() == Some(2) {
+        eprintln!("skipping: {}", String::from_utf8_lossy(&out.stderr).trim());
+        return;
+    }
+    assert!(
+        out.status.success(),
+        "remote favicon failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 /// The shell's error page standing in for a restored entry, rendered remotely, leaves the
 /// entry's title and the failed load's security state alone.
 #[cfg(target_os = "linux")]

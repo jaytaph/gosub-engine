@@ -538,6 +538,9 @@ pub struct TabWorker<C: RenderConfiguration> {
     /// the renders that follow do not fetch it again. Cleared when a navigation
     /// commits a new document.
     remote_favicon: Option<Url>,
+    /// Cancelled when a navigation commits the next document: work for the page that is shown,
+    /// whatever navigation is under way.
+    document_cancel: CancellationToken,
     /// The history entry the shown page is on: the one its document was
     /// committed to, or a fragment navigation's since. A traversal moves the
     /// cursor before its load commits, and a title the renderer reports
@@ -739,6 +742,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
             downloads: std::collections::HashMap::new(),
             next_offer: 0,
             remote_favicon: None,
+            document_cancel: CancellationToken::new(),
             document_entry: None,
             stand_in: false,
         }
@@ -988,8 +992,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
 
     /// Fetch the document's icon through the zone fetcher (so it carries the UA, cookies and
     /// shows up in resource events) and emit `FavIconChanged` with its bytes on success.
-    /// Fire-and-forget: runs on its own task, cancelled with the navigation.
-    fn fetch_favicon(&self, icon_url: Url, nav_cancel: &CancellationToken) {
+    /// Fire-and-forget: runs on its own task, cancelled by `page_cancel`: the navigation's token, or the
+    /// document's when its renderer reports the icon.
+    fn fetch_favicon(&self, icon_url: Url, page_cancel: &CancellationToken) {
         let Some(base_url) = self.context.document_url().cloned() else {
             return;
         };
@@ -1025,7 +1030,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
         let zone_id = self.zone_id;
         let io_tx = self.zone_context.io_tx.clone();
         let event_tx = self.zone_context.event_tx.clone();
-        let cancel = nav_cancel.child_token();
+        let cancel = page_cancel.child_token();
         spawn_named("tab-favicon", async move {
             let Ok((handle, rx)) = submit_to_io(zone_id, Some(tab_id), req, io_tx, Some(cancel.clone())).await else {
                 return;
@@ -1063,6 +1068,10 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 });
             if !is_image {
                 log::debug!("favicon {icon_url}: not an image content type, ignored");
+                return;
+            }
+            // The next page can have come while the answer was waiting here.
+            if cancel.is_cancelled() {
                 return;
             }
             let _ = event_tx.send(EngineEvent::FavIconChanged {
@@ -1190,6 +1199,7 @@ impl<C: RenderConfiguration> TabWorker<C> {
                 self.announce_commit(nav_id);
                 // A new document: whatever icon the last one had is not this one's.
                 self.remote_favicon = None;
+                std::mem::take(&mut self.document_cancel).cancel();
                 // Everything the pipeline records from here belongs to this navigation.
                 // Set before the document so the first rebuild is already attributed.
                 let scope = gosub_shared::timing::ScopeId(nav_id.0);
@@ -4344,8 +4354,9 @@ impl<C: RenderConfiguration> TabWorker<C> {
         if let Some(icon) = favicon.and_then(|f| Url::parse(&f).ok()) {
             if self.remote_favicon.as_ref() != Some(&icon) {
                 self.remote_favicon = Some(icon.clone());
-                let cancel = self.active_nav.as_ref().map(|a| a.cancel.clone()).unwrap_or_default();
-                self.fetch_favicon(icon, &cancel);
+                // Not under the active navigation, which can be the next one by now: the icon
+                // would land on its page.
+                self.fetch_favicon(icon, &self.document_cancel);
             }
         }
     }
